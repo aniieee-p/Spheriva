@@ -1,3 +1,4 @@
+
 /**
  * Login Screen
  * Allows users to login with email/phone and password
@@ -6,17 +7,21 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
+import {
+  validateEmailOrPhone,
+  validatePassword,
+} from '../utils/validation';
 
 const LoginScreen = () => {
   const navigate = useNavigate();
   const { login } = useAuth();
-  
+
   const [formData, setFormData] = useState({
     emailOrPhone: '',
     password: '',
     rememberMe: false,
   });
-  
+
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
@@ -31,9 +36,12 @@ const LoginScreen = () => {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    
-    if (!formData.emailOrPhone || !formData.password) {
-      setError('Please fill in all fields');
+
+    const identifierError = validateEmailOrPhone(formData.emailOrPhone);
+    const passwordError = validatePassword(formData.password);
+
+    if (identifierError || passwordError) {
+      setError(identifierError || passwordError);
       return;
     }
 
@@ -42,7 +50,7 @@ const LoginScreen = () => {
 
     try {
       const result = await login(formData);
-      
+
       if (result.success) {
         navigate('/home');
       } else {
@@ -120,7 +128,7 @@ const LoginScreen = () => {
               />
               <span className="ml-2 text-sm text-gray-600">Remember me</span>
             </label>
-            
+
             <button
               type="button"
               className="text-sm text-blue-600 hover:text-blue-800 font-medium"
