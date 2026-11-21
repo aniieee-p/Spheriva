@@ -1,3 +1,4 @@
+
 /**
  * Register Screen
  * Allows new users to create an account
@@ -6,11 +7,18 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
+import {
+  validateName,
+  validateEmail,
+  validatePhone,
+  validatePassword,
+  validateConfirmPassword,
+} from '../utils/validation';
 
 const RegisterScreen = () => {
   const navigate = useNavigate();
   const { register } = useAuth();
-  
+
   const [formData, setFormData] = useState({
     name: '',
     email: '',
@@ -18,7 +26,7 @@ const RegisterScreen = () => {
     password: '',
     confirmPassword: '',
   });
-  
+
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [errors, setErrors] = useState({});
@@ -29,6 +37,7 @@ const RegisterScreen = () => {
       ...prev,
       [name]: value,
     }));
+
     // Clear specific field error
     if (errors[name]) {
       setErrors(prev => ({ ...prev, [name]: '' }));
@@ -40,38 +49,38 @@ const RegisterScreen = () => {
     const newErrors = {};
 
     // Name validation
-    if (!formData.name.trim()) {
-      newErrors.name = 'Name is required';
+    const nameError = validateName(formData.name);
+    if (nameError) {
+      newErrors.name = nameError;
     } else if (formData.name.length > 50) {
       newErrors.name = 'Name cannot exceed 50 characters';
     }
 
     // Email validation
-    if (!formData.email.trim()) {
-      newErrors.email = 'Email is required';
-    } else if (!/^\w+([\.-]?\w+)*@\w+([\.-]?\w+)*(\.\w{2,3})+$/.test(formData.email)) {
-      newErrors.email = 'Invalid email format';
+    const emailError = validateEmail(formData.email);
+    if (emailError) {
+      newErrors.email = emailError;
     }
 
-    // Phone validation (10-digit Indian number)
-    if (!formData.phoneNumber.trim()) {
-      newErrors.phoneNumber = 'Phone number is required';
-    } else if (!/^[6-9]\d{9}$/.test(formData.phoneNumber)) {
-      newErrors.phoneNumber = 'Invalid phone number (must be 10 digits starting with 6-9)';
+    // Phone validation
+    const phoneError = validatePhone(formData.phoneNumber);
+    if (phoneError) {
+      newErrors.phoneNumber = phoneError;
     }
 
     // Password validation
-    if (!formData.password) {
-      newErrors.password = 'Password is required';
-    } else if (formData.password.length < 6) {
-      newErrors.password = 'Password must be at least 6 characters';
+    const passwordError = validatePassword(formData.password);
+    if (passwordError) {
+      newErrors.password = passwordError;
     }
 
     // Confirm password validation
-    if (!formData.confirmPassword) {
-      newErrors.confirmPassword = 'Please confirm your password';
-    } else if (formData.password !== formData.confirmPassword) {
-      newErrors.confirmPassword = 'Passwords do not match';
+    const confirmPasswordError = validateConfirmPassword(
+      formData.password,
+      formData.confirmPassword
+    );
+    if (confirmPasswordError) {
+      newErrors.confirmPassword = confirmPasswordError;
     }
 
     setErrors(newErrors);
@@ -80,7 +89,7 @@ const RegisterScreen = () => {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    
+
     if (!validateForm()) {
       return;
     }
@@ -90,8 +99,13 @@ const RegisterScreen = () => {
 
     try {
       const { confirmPassword, ...registrationData } = formData;
+
+      registrationData.name = registrationData.name.trim();
+      registrationData.email = registrationData.email.trim();
+      registrationData.phoneNumber = registrationData.phoneNumber.trim();
+
       const result = await register(registrationData);
-      
+
       if (result.success) {
         navigate('/home');
       } else {
