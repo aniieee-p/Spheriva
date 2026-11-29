@@ -13,9 +13,8 @@
 
 import { Geolocation } from '@capacitor/geolocation';
 import { App } from '@capacitor/app';
-import { registerPlugin } from '@capacitor/core';
 
-const BackgroundGeolocation = registerPlugin('BackgroundGeolocation');
+import BackgroundGeolocation from '../services/backgroundGeolocation';
 // ============================================================================
 // CONSTANTS
 // ============================================================================

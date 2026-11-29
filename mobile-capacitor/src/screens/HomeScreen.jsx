@@ -1,4 +1,3 @@
-
 /**
  * SPHERIVA
  * Safety Control Center
@@ -37,899 +36,1390 @@ import {
   LockKeyhole,
 } from 'lucide-react';
 
+
 const HomeScreen = () => {
   const navigate = useNavigate();
   const { user } = useAuth();
 
-  // ==========================================
-  // SESSION STATES
-  // ==========================================
-
-  const [sessionActive, setSessionActive] = useState(false);
-  const [cleanupPending, setCleanupPending] = useState(false);
-  const [locationSyncPending, setLocationSyncPending] = useState(false);
+  const [isSafetyActive, setIsSafetyActive] = useState(false);
   const [sessionId, setSessionId] = useState(null);
+  const [sessionStartedAt, setSessionStartedAt] = useState(null);
+  const [location, setLocation] = useState(null);
 
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState(null);
-  const [successMessage, setSuccessMessage] = useState(null);
+  const [locationLoading, setLocationLoading] = useState(false);
 
+  const [error, setError] = useState('');
+  const [successMessage, setSuccessMessage] = useState('');
+
+  const [showSOSConfirm, setShowSOSConfirm] = useState(false);
   const [sosLoading, setSosLoading] = useState(false);
-  const sosInFlight = useRef(false);
 
-  // ==========================================
-  // CHECK SESSION STATUS
-  // ==========================================
+  const [trustedContacts, setTrustedContacts] = useState([]);
+
+  const locationWatchId = useRef(null);
+  const mountedRef = useRef(true);
+
 
   useEffect(() => {
-    const checkSessionStatus = () => {
-      const status = getSafetySessionStatus();
-      const isActive = status.sessionState === 'active';
+    mountedRef.current = true;
 
-      setLocationSyncPending(status.locationSyncPending);
-
-      const needsCleanup =
-        status.backendCleanupPending ||
-        status.watcherCleanupPending ||
-        status.sessionState === 'backend_end_pending' ||
-        status.sessionState === 'failed_watcher_stuck' ||
-        status.sessionState === 'backend_create_unknown' ||
-        status.sessionState === 'watcher_reconciliation_pending';
-
-      setSessionActive(isActive);
-      setCleanupPending(needsCleanup);
-
-      if (status.recoveryReason === 'backend_session_id_unknown') {
-        setError(
-          'A previous create request may have made a server session, but its ID is unavailable. The backend currently cannot look up that session.'
-        );
-      } else if (
-        status.recoveryReason === 'active_session_already_exists'
-      ) {
-        setError(
-          'An active safety session already exists for this account, possibly on another device. This device will not adopt or end it.'
-        );
-      } else if (status.recoveryReason === 'watcher_id_unavailable') {
-        setError(
-          'A previous native watcher may still exist, but the plugin cannot discover its ID. New sessions are blocked.'
-        );
-      } else if (status.recoveryReason === 'watcher_removal_failed') {
-        setError(
-          'Removing the previous native watcher failed. Retry cleanup before starting another session.'
-        );
-      } else if (status.recoveryReason === 'tracking_state_read_failed') {
-        setError(
-          'Saved tracking state could not be read. A new session is blocked until recovery succeeds.'
-        );
-      } else if (!needsCleanup) {
-        setError(null);
-      }
-
-      if (isActive || needsCleanup) {
-        setSessionId(status.activeSessionId);
-      } else {
-        setSessionId(null);
-      }
-    };
-
-    checkSessionStatus();
-
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        checkSessionStatus();
-      }
-    };
-
-    const handleLocationSyncState = (event) => {
-      setLocationSyncPending(event.detail?.pending === true);
-    };
-
-    document.addEventListener(
-      'visibilitychange',
-      handleVisibilityChange
-    );
-
-    window.addEventListener(
-      'spheriva:location-sync-state',
-      handleLocationSyncState
-    );
+    loadSafetyStatus();
+    loadTrustedContacts();
 
     return () => {
-      document.removeEventListener(
-        'visibilitychange',
-        handleVisibilityChange
-      );
+      mountedRef.current = false;
 
-      window.removeEventListener(
-        'spheriva:location-sync-state',
-        handleLocationSyncState
-      );
+      if (locationWatchId.current !== null) {
+        Geolocation.clearWatch({
+          id: locationWatchId.current,
+        }).catch(() => {});
+      }
     };
   }, []);
 
-  // ==========================================
-  // EMERGENCY SOS HANDLER
-  // ==========================================
 
-  const handleSOS = async () => {
-    if (sosInFlight.current) return;
-
-    const accountId = user?.id || user?._id;
-
-    if (!accountId) {
-      setError('Please sign in before recording an SOS alert.');
-      return;
-    }
-
-    const pendingKey = `spheriva:sos-pending:${accountId}`;
-
-    let pendingRequest;
-
+  const loadSafetyStatus = async () => {
     try {
-      const stored = sessionStorage.getItem(pendingKey);
+      setLoading(true);
+      setError('');
 
-      pendingRequest = stored ? JSON.parse(stored) : null;
-    } catch {
-      setError(
-        'Could not access SOS retry state. No request was sent.'
-      );
-      return;
-    }
+      const response = await getSafetySessionStatus();
 
-    const isRetry = Boolean(pendingRequest?.clientRequestId);
+      if (!mountedRef.current) return;
 
-    const confirmed = window.confirm(
-      isRetry
-        ? 'A previous SOS request may already be recorded. Retry the SAME request to check its result?'
-        : 'Record an emergency SOS alert? This saves an alert on the server, but does not yet confirm notifications to trusted contacts.'
-    );
-
-    if (!confirmed) return;
-
-    sosInFlight.current = true;
-
-    setSosLoading(true);
-    setError(null);
-    setSuccessMessage(null);
-
-    try {
-      let alertData = pendingRequest;
-
-      if (!isRetry) {
-        if (!globalThis.crypto?.getRandomValues) {
-          throw new Error(
-            'Secure request ID generation is unavailable. SOS was not sent.'
-          );
-        }
-
-        const bytes = new Uint8Array(16);
-
-        globalThis.crypto.getRandomValues(bytes);
-
-        const clientRequestId = Array.from(
-          bytes,
-          (byte) => byte.toString(16).padStart(2, '0')
-        ).join('');
-
-        alertData = {
-          clientRequestId,
-          situation: 'User triggered emergency SOS',
-        };
-
-        // Location failure must not silently block SOS.
-
-        try {
-          const position = await Geolocation.getCurrentPosition({
-            enableHighAccuracy: true,
-            timeout: 10000,
-            maximumAge: 0,
-          });
-
-          if (
-            Number.isFinite(position?.coords?.latitude) &&
-            Number.isFinite(position?.coords?.longitude)
-          ) {
-            alertData.latitude = position.coords.latitude;
-            alertData.longitude = position.coords.longitude;
-
-            if (Number.isFinite(position.coords.accuracy)) {
-              alertData.accuracy = position.coords.accuracy;
-            }
-          }
-        } catch (locationError) {
-          console.warn('SOS location unavailable:', locationError);
-
-          const continueWithoutLocation = window.confirm(
-            'GPS location is unavailable. Record the SOS alert without location?'
-          );
-
-          if (!continueWithoutLocation) return;
-        }
-
-        if (sessionActive && sessionId && !cleanupPending) {
-          alertData.sessionId = sessionId;
-        }
-
-        sessionStorage.setItem(
-          pendingKey,
-          JSON.stringify(alertData)
-        );
-      }
-
-      const result = await apiService.sendEmergencyAlert(alertData);
-
-      if (result?.success === true) {
-        sessionStorage.removeItem(pendingKey);
-
-        setSuccessMessage(
-          'SOS alert recorded on the server. Trusted-contact notification is not confirmed.'
-        );
+      if (response?.success && response?.session) {
+        setIsSafetyActive(true);
+        setSessionId(response.session._id);
+        setSessionStartedAt(response.session.startedAt);
       } else {
-        setError(
-          result?.message ||
-          'SOS result is uncertain. Retry using the same request.'
-        );
+        setIsSafetyActive(false);
+        setSessionId(null);
+        setSessionStartedAt(null);
       }
     } catch (err) {
-      if (
-        err?.status >= 400 &&
-        err?.status < 500 &&
-        err.status !== 408 &&
-        err.status !== 429
-      ) {
-        try {
-          sessionStorage.removeItem(pendingKey);
-        } catch {
-          // No operation
-        }
-      }
+      console.error('Error loading safety status:', err);
 
-      setError(
-        err?.status === 0
-          ? 'Network or timeout error. SOS may have been recorded. Retry using the same request ID when connected.'
-          : err?.message ||
-            'Unable to confirm SOS alert. Please try again.'
-      );
+      if (mountedRef.current) {
+        setError('Unable to load safety session status.');
+      }
     } finally {
-      sosInFlight.current = false;
-      setSosLoading(false);
+      if (mountedRef.current) {
+        setLoading(false);
+      }
     }
   };
 
-  // ==========================================
-  // START SAFETY SESSION
-  // ==========================================
 
-  const handleStartSession = async () => {
-    setLoading(true);
-    setError(null);
-    setSuccessMessage(null);
-
+  const loadTrustedContacts = async () => {
     try {
-      const result = await startSafetySession({
-        userId: user?.id || user?._id,
-        backgroundMessage: `${
-          user?.name || 'User'
-        } is being tracked for safety`,
-        backgroundTitle: 'Spheriva Safety Session Active',
-        distanceFilter: 10,
+      const response = await apiService.getEmergencyContacts();
+
+      if (!mountedRef.current) return;
+
+      if (response?.success) {
+        setTrustedContacts(response.contacts || []);
+      }
+    } catch (err) {
+      console.error('Error loading trusted contacts:', err);
+    }
+  };
+
+
+  const getCurrentLocation = async () => {
+    try {
+      setLocationLoading(true);
+      setError('');
+
+      const permission = await Geolocation.checkPermissions();
+
+      if (permission.location !== 'granted') {
+        const requested = await Geolocation.requestPermissions();
+
+        if (requested.location !== 'granted') {
+          throw new Error('Location permission is required.');
+        }
+      }
+
+      const position = await Geolocation.getCurrentPosition({
+        enableHighAccuracy: true,
+        timeout: 15000,
+        maximumAge: 0,
       });
 
-      if (result.success) {
-        setSessionActive(true);
-        setCleanupPending(false);
-        setSessionId(result.sessionId);
+      const currentLocation = {
+        latitude: position.coords.latitude,
+        longitude: position.coords.longitude,
+      };
 
-        setSuccessMessage(
-          'Safety session started successfully!'
-        );
-
-        setTimeout(() => setSuccessMessage(null), 3000);
-      } else {
-        setSessionActive(false);
-
-        const needsCleanup =
-          result.cleanupPending === true ||
-          result.backendCleanupPending === true ||
-          result.watcherCleanupPending === true;
-
-        setCleanupPending(needsCleanup);
-        setSessionId(result.sessionId || null);
-
-        let errorMsg = 'Failed to start safety session';
-
-        if (result.reason === 'invalid_options') {
-          errorMsg =
-            'Invalid session options: ' +
-            result.errors.join(', ');
-        } else if (
-          result.reason === 'location_permission_denied'
-        ) {
-          errorMsg =
-            'Location permission is required. Please enable it in Settings.';
-        } else if (result.reason === 'stuck_watcher_exists') {
-          errorMsg =
-            result.note ||
-            'Previous session cleanup required. Please retry cleanup.';
-        } else if (result.reason === 'invalid_state') {
-          errorMsg =
-            result.note ||
-            `Cannot start session in current state: ${result.currentState}`;
-        } else if (
-          result.reason === 'backend_create_result_unknown' ||
-          result.reason === 'backend_session_id_unknown'
-        ) {
-          errorMsg =
-            'The server may have created a session but its ID was not received. Another session is blocked until the backend can look it up.';
-        } else if (result.reason === 'watcher_id_unavailable') {
-          errorMsg =
-            'A previous watcher may still be running, but its ID was not saved and the plugin cannot list watchers. Do not start another session.';
-        } else if (result.watcherCleanupPending) {
-          errorMsg =
-            'Native watcher cleanup is pending. Retry cleanup before starting or logging out.';
-        } else if (result.backendCleanupPending) {
-          errorMsg =
-            'The session could not start and backend cleanup is pending. Retry cleanup before starting again.';
-        } else {
-          errorMsg = result.note || result.reason || errorMsg;
-        }
-
-        setError(errorMsg);
+      if (mountedRef.current) {
+        setLocation(currentLocation);
       }
+
+      return currentLocation;
     } catch (err) {
-      console.error('Error starting session:', err);
+      console.error('Error getting current location:', err);
 
-      const status = getSafetySessionStatus();
+      if (mountedRef.current) {
+        setError(err.message || 'Unable to get your current location.');
+      }
 
-      const needsCleanup =
-        status.backendCleanupPending ||
-        status.watcherCleanupPending ||
-        status.sessionState === 'backend_create_unknown' ||
-        status.sessionState === 'watcher_reconciliation_pending' ||
-        status.sessionState === 'failed_watcher_stuck';
-
-      setSessionActive(status.sessionState === 'active');
-      setCleanupPending(needsCleanup);
-
-      setSessionId(
-        needsCleanup ? status.activeSessionId : null
-      );
-
-      setError('Unexpected error: ' + err.message);
+      return null;
     } finally {
-      setLoading(false);
+      if (mountedRef.current) {
+        setLocationLoading(false);
+      }
     }
   };
 
-  // ==========================================
-  // STOP SESSION / RETRY CLEANUP
-  // ==========================================
 
-  const handleStopSession = async () => {
-    setLoading(true);
-    setError(null);
-    setSuccessMessage(null);
+  const startSession = async () => {
+    try {
+      setLoading(true);
+      setError('');
+      setSuccessMessage('');
+
+      const currentLocation = await getCurrentLocation();
+
+      if (!currentLocation) {
+        throw new Error('Current location could not be obtained.');
+      }
+
+      const response = await startSafetySession();
+
+      if (!response?.success) {
+        throw new Error(
+          response?.message || 'Unable to start safety session.'
+        );
+      }
+
+      if (!mountedRef.current) return;
+
+      setIsSafetyActive(true);
+      setSessionId(response.session?._id || response.sessionId);
+      setSessionStartedAt(
+        response.session?.startedAt || new Date().toISOString()
+      );
+
+      setLocation(currentLocation);
+
+      setSuccessMessage(
+        'Safety session started successfully.'
+      );
+    } catch (err) {
+      console.error('Error starting safety session:', err);
+
+      if (mountedRef.current) {
+        setError(
+          err.message || 'Unable to start safety session.'
+        );
+      }
+    } finally {
+      if (mountedRef.current) {
+        setLoading(false);
+      }
+    }
+  };
+
+
+  const stopSession = async () => {
+    try {
+      setLoading(true);
+      setError('');
+      setSuccessMessage('');
+
+      await stopSafetySession();
+
+      if (!mountedRef.current) return;
+
+      setIsSafetyActive(false);
+      setSessionId(null);
+      setSessionStartedAt(null);
+
+      setSuccessMessage(
+        'Safety session ended successfully.'
+      );
+    } catch (err) {
+      console.error('Error stopping safety session:', err);
+
+      if (mountedRef.current) {
+        setError(
+          err.message || 'Unable to stop safety session.'
+        );
+      }
+    } finally {
+      if (mountedRef.current) {
+        setLoading(false);
+      }
+    }
+  };
+
+
+  const handleSafetyToggle = async () => {
+    if (isSafetyActive) {
+      await stopSession();
+    } else {
+      await startSession();
+    }
+  };
+    const sendEmergencyAlert = async () => {
+    try {
+      setSosLoading(true);
+      setError('');
+      setSuccessMessage('');
+
+      let currentLocation = location;
+
+      if (!currentLocation) {
+        currentLocation = await getCurrentLocation();
+      }
+
+      const alertData = {
+        sessionId: sessionId || undefined,
+        location: currentLocation
+          ? {
+              latitude: currentLocation.latitude,
+              longitude: currentLocation.longitude,
+            }
+          : undefined,
+      };
+
+      const response = await apiService.sendEmergencyAlert(alertData);
+
+      if (!response?.success) {
+        throw new Error(
+          response?.message || 'Unable to send emergency alert.'
+        );
+      }
+
+      if (mountedRef.current) {
+        setShowSOSConfirm(false);
+        setSuccessMessage(
+          'SOS alert sent successfully to your emergency contacts.'
+        );
+      }
+    } catch (err) {
+      console.error('Error sending emergency alert:', err);
+
+      if (mountedRef.current) {
+        setError(
+          err.message || 'Unable to send emergency alert.'
+        );
+      }
+    } finally {
+      if (mountedRef.current) {
+        setSosLoading(false);
+      }
+    }
+  };
+
+
+  const handleSOSClick = () => {
+    setError('');
+    setSuccessMessage('');
+    setShowSOSConfirm(true);
+  };
+
+
+  const cancelSOS = () => {
+    if (!sosLoading) {
+      setShowSOSConfirm(false);
+    }
+  };
+
+
+  const handleBack = () => {
+    navigate(-1);
+  };
+
+
+  const formatTime = (dateValue) => {
+    if (!dateValue) {
+      return '--:--';
+    }
 
     try {
-      const result = await stopSafetySession();
-
-      if (result.success) {
-        setSessionActive(false);
-        setCleanupPending(false);
-        setSessionId(null);
-
-        setLocationSyncPending(
-          result.locationSyncPending === true
-        );
-
-        setSuccessMessage(
-          result.locationSyncPending
-            ? 'Safety session ended, but the latest location could not be synced.'
-            : 'Safety session stopped successfully!'
-        );
-
-        setTimeout(() => setSuccessMessage(null), 3000);
-      } else {
-        setSessionActive(false);
-
-        const needsCleanup =
-          result.cleanupPending === true ||
-          result.backendCleanupPending === true ||
-          result.watcherCleanupPending === true ||
-          result.reason === 'watcher_removal_failed';
-
-        setCleanupPending(needsCleanup);
-
-        setSessionId(
-          needsCleanup
-            ? result.sessionId ||
-              result.stoppedSessionId ||
-              sessionId
-            : null
-        );
-
-        if (result.locationSyncPending !== undefined) {
-          setLocationSyncPending(
-            result.locationSyncPending
-          );
-        }
-
-        let errorMsg = 'Failed to stop safety session';
-
-        if (result.reason === 'invalid_state') {
-          errorMsg =
-            `Cannot stop session in current state: ${result.currentState}`;
-        } else if (
-          result.reason === 'watcher_removal_failed'
-        ) {
-          errorMsg =
-            'Tracking is still running because the watcher could not be removed. Retry cleanup before logging out.';
-        } else if (
-          result.reason === 'watcher_id_unavailable'
-        ) {
-          errorMsg =
-            'A previous native watcher may remain, but the plugin cannot discover its ID. New sessions remain blocked.';
-        } else if (
-          result.reason === 'backend_session_id_unknown'
-        ) {
-          errorMsg =
-            'The server may have created a session but the client did not receive its ID. Backend recovery is required before another session can start.';
-        } else if (result.watcherCleanupPending) {
-          errorMsg =
-            'Native watcher cleanup is still pending. Retry cleanup before starting another session.';
-        } else if (result.backendCleanupPending) {
-          errorMsg =
-            'Tracking stopped, but backend session cleanup is pending. Retry to confirm the session has ended.';
-        } else {
-          errorMsg =
-            result.note || result.reason || errorMsg;
-        }
-
-        setError(errorMsg);
-      }
-    } catch (err) {
-      console.error('Error stopping session:', err);
-
-      const status = getSafetySessionStatus();
-
-      const needsCleanup =
-        status.backendCleanupPending ||
-        status.watcherCleanupPending ||
-        status.sessionState === 'backend_create_unknown' ||
-        status.sessionState === 'watcher_reconciliation_pending' ||
-        status.sessionState === 'failed_watcher_stuck';
-
-      setSessionActive(status.sessionState === 'active');
-      setCleanupPending(needsCleanup);
-
-      setSessionId(
-        needsCleanup ? status.activeSessionId : null
-      );
-
-      setError('Unexpected error: ' + err.message);
-    } finally {
-      setLoading(false);
+      return new Date(dateValue).toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+    } catch {
+      return '--:--';
     }
   };
 
-  // ==========================================
-  // PROFESSIONAL SAFETY CONTROL CENTER UI
-  // ==========================================
+
+  const formatDate = (dateValue) => {
+    if (!dateValue) {
+      return '';
+    }
+
+    try {
+      return new Date(dateValue).toLocaleDateString([], {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+      });
+    } catch {
+      return '';
+    }
+  };
+
+
+  const getSessionDuration = () => {
+    if (!sessionStartedAt) {
+      return '00:00';
+    }
+
+    const startTime = new Date(sessionStartedAt).getTime();
+    const currentTime = Date.now();
+
+    const difference = Math.max(
+      0,
+      currentTime - startTime
+    );
+
+    const totalSeconds = Math.floor(
+      difference / 1000
+    );
+
+    const hours = Math.floor(
+      totalSeconds / 3600
+    );
+
+    const minutes = Math.floor(
+      (totalSeconds % 3600) / 60
+    );
+
+    const seconds = totalSeconds % 60;
+
+    return [
+      hours > 0 ? String(hours).padStart(2, '0') : '00',
+      String(minutes).padStart(2, '0'),
+      String(seconds).padStart(2, '0'),
+    ].join(':');
+  };
+
+
+  useEffect(() => {
+    let timer;
+
+    if (isSafetyActive && sessionStartedAt) {
+      timer = setInterval(() => {
+        if (mountedRef.current) {
+          setSessionStartedAt((previous) => {
+            return previous;
+          });
+        }
+      }, 1000);
+    }
+
+    return () => {
+      if (timer) {
+        clearInterval(timer);
+      }
+    };
+  }, [isSafetyActive, sessionStartedAt]);
+
+
+  const openTrustedContacts = () => {
+    navigate('/trusted-contacts');
+  };
+
+
+  const openProfile = () => {
+    navigate('/profile');
+  };
+
+
+  const openSessionHistory = () => {
+    navigate('/session-history');
+  };
+
+
+  const openDashboard = () => {
+    navigate('/dashboard');
+  };
+
+
+  const retryStatus = async () => {
+    setError('');
+    setSuccessMessage('');
+    await loadSafetyStatus();
+  };
+
 
   return (
-    <div className="min-h-screen bg-[#F5F7FA] text-slate-900">
+    <div className="min-h-screen bg-slate-950 text-white">
 
-      {/* Top Navigation */}
-      <header className="bg-[#0B1423] text-white">
-        <div className="max-w-6xl mx-auto px-5 sm:px-8 py-5 flex items-center justify-between gap-4">
+      {/* Header */}
 
-          <button
-            type="button"
-            onClick={() => navigate('/home')}
-            className="inline-flex items-center gap-2 text-sm text-slate-300 hover:text-white transition"
-          >
-            <ArrowLeft size={18} />
-            Back to Dashboard
-          </button>
+      <header className="sticky top-0 z-40 border-b border-white/10 bg-slate-950/90 backdrop-blur-xl">
 
-          <div className="inline-flex items-center gap-2">
-            <ShieldCheck
-              size={25}
-              className="text-teal-400"
-            />
+        <div className="mx-auto flex max-w-7xl items-center justify-between px-4 py-4 sm:px-6 lg:px-8">
 
-            <span className="font-extrabold tracking-widest text-lg">
-              SPHERIVA
-            </span>
-          </div>
-        </div>
-      </header>
+          <div className="flex items-center gap-3">
 
-      <main className="max-w-6xl mx-auto px-5 sm:px-8 py-8 space-y-6">
-
-        {/* Page Introduction */}
-        <section className="flex flex-wrap items-end justify-between gap-4">
-
-          <div>
-            <p className="flex items-center gap-2 text-teal-700 font-bold text-xs uppercase tracking-[0.18em]">
-              <ShieldCheck size={17} />
-              Personal Safety
-            </p>
-
-            <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight mt-3">
-              Safety Control Center
-            </h1>
-
-            <p className="text-slate-500 text-sm sm:text-base mt-3 max-w-2xl">
-              Manage safety sessions, location tracking,
-              and emergency SOS alerts in one place.
-            </p>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => navigate('/history')}
-            className="inline-flex items-center gap-2 rounded-xl bg-white border border-slate-200 px-4 py-3 text-sm font-semibold hover:border-teal-300 hover:shadow-sm transition"
-          >
-            <Clock3 size={18} />
-            View Session History
-          </button>
-
-        </section>
-
-        {/* Error Feedback */}
-        {error && (
-          <div
-            role="alert"
-            className="rounded-2xl bg-red-50 border border-red-200 p-5 flex items-start gap-3 text-red-900"
-          >
-            <AlertTriangle
-              size={21}
-              className="shrink-0 mt-0.5"
-            />
+            <button
+              type="button"
+              onClick={handleBack}
+              className="rounded-xl border border-white/10 bg-white/5 p-2 transition hover:bg-white/10"
+            >
+              <ArrowLeft size={20} />
+            </button>
 
             <div>
-              <p className="font-bold text-sm">
-                Action Needs Attention
-              </p>
+              <h1 className="text-lg font-bold tracking-tight sm:text-xl">
+                Spheriva
+              </h1>
 
-              <p className="text-sm mt-1 leading-relaxed">
-                {error}
+              <p className="text-xs text-slate-400">
+                Safety Control Center
               </p>
             </div>
-          </div>
-        )}
 
-        {/* Success Feedback */}
-        {successMessage && (
-          <div
-            role="status"
-            className="rounded-2xl bg-teal-50 border border-teal-200 p-5 flex items-start gap-3 text-teal-900"
-          >
-            <CheckCircle2
-              size={21}
-              className="shrink-0 mt-0.5"
+          </div>
+
+
+          <div className="flex items-center gap-2">
+
+            <button
+              type="button"
+              onClick={openTrustedContacts}
+              className="hidden rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm font-medium transition hover:bg-white/10 sm:flex sm:items-center sm:gap-2"
+            >
+              <Users size={17} />
+              Trusted Contacts
+            </button>
+
+            <button
+              type="button"
+              onClick={openProfile}
+              className="flex h-10 w-10 items-center justify-center rounded-full border border-white/10 bg-white/5 text-sm font-bold"
+            >
+              {user?.name?.charAt(0)?.toUpperCase() || 'U'}
+            </button>
+
+          </div>
+
+        </div>
+
+      </header>
+
+
+      {/* Main */}
+
+      <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
+
+        {/* Error message */}
+
+        {error && (
+          <div className="mb-5 flex items-start gap-3 rounded-2xl border border-red-500/20 bg-red-500/10 p-4">
+
+            <AlertTriangle
+              size={20}
+              className="mt-0.5 shrink-0"
             />
 
-            <p className="text-sm font-medium leading-relaxed">
-              {successMessage}
-            </p>
-          </div>
-        )}
-
-        {/* Main Cards */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
-
-          {/* ===================================
-              SAFETY SESSION
-          =================================== */}
-
-          <section className="bg-white border border-slate-200 rounded-3xl shadow-sm overflow-hidden">
-
-            <div className="p-6 sm:p-8">
-
-              <div className="flex items-start justify-between gap-3">
-
-                <div className="w-14 h-14 bg-teal-50 rounded-2xl text-teal-700 flex items-center justify-center">
-                  <Navigation size={28} />
-                </div>
-
-                <span
-                  className={`text-xs font-bold px-3 py-2 rounded-full ${
-                    cleanupPending
-                      ? 'bg-amber-100 text-amber-800'
-                      : sessionActive
-                      ? 'bg-teal-100 text-teal-800'
-                      : 'bg-slate-100 text-slate-600'
-                  }`}
-                >
-                  {cleanupPending
-                    ? 'Cleanup Pending'
-                    : sessionActive
-                    ? 'Tracking Active'
-                    : 'Session Inactive'}
-                </span>
-              </div>
-
-              <h2 className="text-2xl font-bold mt-6">
-                Safety Session
-              </h2>
-
-              <p className="text-slate-500 text-sm leading-relaxed mt-2">
-                Start safety tracking before a journey.
-                Monitor session state and stop tracking
-                when you are finished.
-              </p>
-
-              {/* Session Details */}
-              <div className="mt-6 bg-[#F6FAF9] rounded-2xl p-5 border border-teal-100">
-
-                <div className="flex items-start gap-3">
-
-                  <MapPin
-                    size={22}
-                    className="shrink-0 text-teal-700"
-                  />
-
-                  <div>
-                    <p className="text-sm font-bold text-slate-900">
-                      Current Tracking Status
-                    </p>
-
-                    <p className="text-sm text-slate-600 mt-2 leading-relaxed">
-                      {cleanupPending
-                        ? 'A previous safety session requires cleanup or recovery before another session can start.'
-                        : sessionActive
-                        ? 'This device reports an active safety tracking session.'
-                        : 'No active safety tracking session is reported on this device.'}
-                    </p>
-                  </div>
-
-                </div>
-
-                {sessionId && (
-                  <div className="mt-4 border-t border-teal-100 pt-4">
-                    <p className="text-xs text-slate-500 font-semibold">
-                      Session Reference
-                    </p>
-
-                    <p className="text-xs font-mono text-slate-600 break-all mt-1">
-                      {sessionId}
-                    </p>
-                  </div>
-                )}
-
-                {locationSyncPending && (
-                  <div
-                    role="status"
-                    className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-amber-900 text-xs leading-relaxed"
-                  >
-                    {sessionActive
-                      ? 'A location update could not sync. Tracking continues and will retry with a newer update.'
-                      : 'The latest location could not sync before tracking stopped.'}
-                  </div>
-                )}
-
-              </div>
-
-              {/* Functional Session Controls */}
-              {!sessionActive && !cleanupPending ? (
-                <button
-                  type="button"
-                  onClick={handleStartSession}
-                  disabled={loading || sosLoading}
-                  className="w-full mt-6 bg-teal-700 hover:bg-teal-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl px-5 py-4 text-white font-bold flex items-center justify-center gap-2 transition"
-                >
-                  <Navigation size={20} />
-
-                  {loading
-                    ? 'Starting Session...'
-                    : 'Start Safety Session'}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={handleStopSession}
-                  disabled={loading || sosLoading}
-                  className="w-full mt-6 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl px-5 py-4 text-white font-bold flex items-center justify-center gap-2 transition"
-                >
-                  <RefreshCw size={20} />
-
-                  {loading
-                    ? 'Processing Session...'
-                    : cleanupPending
-                    ? 'Retry Session Cleanup'
-                    : 'Stop Safety Session'}
-                </button>
-              )}
-
-              <p className="text-xs text-slate-500 text-center mt-4 leading-relaxed">
-                GPS permission may be requested.
-                Session actions use the existing tracking service.
-              </p>
-
-            </div>
-          </section>
-
-          {/* ===================================
-              EMERGENCY SOS
-          =================================== */}
-
-          <section className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-[#101B2B] via-[#301B2B] to-[#581B32] text-white shadow-sm">
-
-            <div className="absolute -right-20 -top-20 w-64 h-64 rounded-full bg-rose-500/10 blur-3xl pointer-events-none" />
-
-            <div className="relative p-6 sm:p-8">
-
-              <div className="w-14 h-14 bg-rose-500/20 border border-rose-300/20 rounded-2xl flex items-center justify-center text-rose-200">
-                <Siren size={29} />
-              </div>
-
-              <span className="inline-flex items-center gap-2 rounded-full border border-rose-300/20 bg-rose-400/10 text-rose-200 px-3 py-2 mt-6 text-xs font-bold">
-                <Activity size={15} />
-                Server Alert Recording
-              </span>
-
-              <h2 className="text-3xl font-extrabold mt-5">
-                Emergency SOS
-              </h2>
-
-              <p className="text-slate-300 text-sm mt-4 leading-relaxed">
-                In an emergency, you can record an SOS alert
-                on the backend. GPS coordinates will be
-                attached when available.
+            <div className="flex-1">
+              <p className="text-sm font-medium text-red-200">
+                {error}
               </p>
 
               <button
                 type="button"
-                onClick={handleSOS}
-                disabled={sosLoading || loading}
-                className="mt-7 w-full bg-rose-600 hover:bg-rose-700 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl px-5 py-4 text-white font-bold flex justify-center items-center gap-3 transition"
+                onClick={retryStatus}
+                className="mt-2 inline-flex items-center gap-2 text-xs font-semibold text-red-300 hover:text-red-200"
               >
-                <Siren size={22} />
-
-                {sosLoading
-                  ? 'Recording SOS...'
-                  : 'Record Emergency SOS'}
+                <RefreshCw size={14} />
+                Try again
               </button>
+            </div>
 
-              <div className="mt-6 rounded-xl border border-white/10 bg-white/10 p-4">
+          </div>
+        )}
 
-                <div className="flex items-start gap-3">
-                  <AlertTriangle
-                    size={20}
-                    className="shrink-0 text-amber-300"
-                  />
 
-                  <div>
-                    <p className="text-sm font-bold text-white">
-                      Important Safety Information
-                    </p>
+        {/* Success message */}
 
-                    <p className="text-xs text-slate-200 mt-2 leading-relaxed">
-                      SOS recording does not confirm
-                      notification delivery to trusted contacts
-                      or emergency services.
-                    </p>
+        {successMessage && (
+          <div className="mb-5 flex items-start gap-3 rounded-2xl border border-emerald-500/20 bg-emerald-500/10 p-4">
 
-                    <p className="text-xs text-slate-200 mt-2">
-                      For immediate emergency assistance
-                      in India, dial 112.
-                    </p>
-                  </div>
+            <CheckCircle2
+              size={20}
+              className="mt-0.5 shrink-0"
+            />
+
+            <p className="text-sm font-medium text-emerald-200">
+              {successMessage}
+            </p>
+
+          </div>
+        )}
+
+
+        {/* Welcome section */}
+
+        <section className="mb-6">
+
+          <div className="rounded-3xl border border-white/10 bg-gradient-to-br from-slate-900 via-slate-900 to-slate-800 p-5 shadow-xl sm:p-7">
+
+            <div className="flex flex-col gap-6 lg:flex-row lg:items-center lg:justify-between">
+
+              <div>
+
+                <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-slate-300">
+                  <Activity size={14} />
+                  Personal Safety System
+                </div>
+
+                <h2 className="text-2xl font-bold sm:text-3xl">
+                  Stay safe,{' '}
+                  <span className="text-slate-300">
+                    {user?.name?.split(' ')[0] || 'User'}
+                  </span>
+                </h2>
+
+                <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-400">
+                  Keep your safety session active to share your
+                  location with your trusted contacts when needed.
+                </p>
+
+              </div>
+
+
+              <div
+                className={`flex w-fit items-center gap-3 rounded-2xl border px-4 py-3 ${
+                  isSafetyActive
+                    ? 'border-emerald-500/30 bg-emerald-500/10'
+                    : 'border-white/10 bg-white/5'
+                }`}
+              >
+
+                <div
+                  className={`h-3 w-3 rounded-full ${
+                    isSafetyActive
+                      ? 'bg-emerald-400'
+                      : 'bg-slate-500'
+                  }`}
+                />
+
+                <div>
+
+                  <p className="text-xs text-slate-400">
+                    Safety Status
+                  </p>
+
+                  <p className="text-sm font-semibold">
+                    {isSafetyActive
+                      ? 'Session Active'
+                      : 'Session Inactive'}
+                  </p>
+
                 </div>
 
               </div>
 
             </div>
-          </section>
-
-        </div>
-
-        {/* ===================================
-            QUICK ACCESS
-        =================================== */}
-
-        <section>
-          <div className="flex items-center gap-3 mb-5">
-            <LockKeyhole
-              size={20}
-              className="text-teal-700"
-            />
-
-            <h2 className="text-lg font-bold">
-              Quick Safety Access
-            </h2>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-
-            {/* Contacts */}
-            <button
-              type="button"
-              onClick={() => navigate('/contacts')}
-              className="bg-white border border-slate-200 hover:border-teal-300 hover:shadow-md rounded-2xl p-5 flex items-center gap-4 text-left transition"
-            >
-              <span className="w-12 h-12 bg-teal-50 rounded-xl flex items-center justify-center text-teal-700">
-                <Users size={23} />
-              </span>
-
-              <span className="flex-1">
-                <span className="block font-bold text-sm">
-                  Trusted Contacts
-                </span>
-
-                <span className="block text-xs text-slate-500 mt-1">
-                  Manage your trusted circle
-                </span>
-              </span>
-
-              <ChevronRight
-                size={18}
-                className="text-slate-400"
-              />
-            </button>
-
-            {/* Calling */}
-            <button
-              type="button"
-              onClick={() => navigate('/real-calling')}
-              className="bg-white border border-slate-200 hover:border-teal-300 hover:shadow-md rounded-2xl p-5 flex items-center gap-4 text-left transition"
-            >
-              <span className="w-12 h-12 bg-sky-50 rounded-xl flex items-center justify-center text-sky-700">
-                <Phone size={23} />
-              </span>
-
-              <span className="flex-1">
-                <span className="block font-bold text-sm">
-                  Voice & Video Calls
-                </span>
-
-                <span className="block text-xs text-slate-500 mt-1">
-                  Open real calling center
-                </span>
-              </span>
-
-              <ChevronRight
-                size={18}
-                className="text-slate-400"
-              />
-            </button>
-
-            {/* History */}
-            <button
-              type="button"
-              onClick={() => navigate('/history')}
-              className="bg-white border border-slate-200 hover:border-teal-300 hover:shadow-md rounded-2xl p-5 flex items-center gap-4 text-left transition"
-            >
-              <span className="w-12 h-12 bg-violet-50 rounded-xl flex items-center justify-center text-violet-700">
-                <Clock3 size={23} />
-              </span>
-
-              <span className="flex-1">
-                <span className="block font-bold text-sm">
-                  Safety History
-                </span>
-
-                <span className="block text-xs text-slate-500 mt-1">
-                  View your session records
-                </span>
-              </span>
-
-              <ChevronRight
-                size={18}
-                className="text-slate-400"
-              />
-            </button>
 
           </div>
+
+        </section>
+                {/* Safety Session Control */}
+
+        <section className="mb-6">
+
+          <div className="grid gap-5 lg:grid-cols-3">
+
+            {/* Main Safety Card */}
+
+            <div className="lg:col-span-2">
+
+              <div className="h-full rounded-3xl border border-white/10 bg-slate-900 p-5 shadow-xl sm:p-6">
+
+                <div className="flex items-start justify-between gap-4">
+
+                  <div className="flex items-start gap-4">
+
+                    <div
+                      className={`flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl ${
+                        isSafetyActive
+                          ? 'bg-emerald-500/15 text-emerald-400'
+                          : 'bg-slate-800 text-slate-300'
+                      }`}
+                    >
+                      <ShieldCheck size={28} />
+                    </div>
+
+                    <div>
+
+                      <p className="text-sm font-semibold text-slate-200">
+                        Safety Session
+                      </p>
+
+                      <p className="mt-1 text-xs leading-5 text-slate-400">
+                        {isSafetyActive
+                          ? 'Your safety session is currently active.'
+                          : 'Start a session when you want your safety tracking to begin.'}
+                      </p>
+
+                    </div>
+
+                  </div>
+
+
+                  <div
+                    className={`rounded-full px-3 py-1 text-xs font-semibold ${
+                      isSafetyActive
+                        ? 'bg-emerald-500/10 text-emerald-300'
+                        : 'bg-slate-800 text-slate-400'
+                    }`}
+                  >
+                    {isSafetyActive ? 'ACTIVE' : 'INACTIVE'}
+                  </div>
+
+                </div>
+
+
+                {/* Session information */}
+
+                {isSafetyActive && (
+                  <div className="mt-6 grid gap-3 sm:grid-cols-3">
+
+                    <div className="rounded-2xl border border-white/5 bg-slate-800/60 p-4">
+
+                      <div className="mb-2 flex items-center gap-2 text-slate-400">
+                        <Clock3 size={15} />
+                        <span className="text-xs">
+                          Started
+                        </span>
+                      </div>
+
+                      <p className="text-sm font-semibold text-white">
+                        {formatTime(sessionStartedAt)}
+                      </p>
+
+                      <p className="mt-1 text-xs text-slate-500">
+                        {formatDate(sessionStartedAt)}
+                      </p>
+
+                    </div>
+
+
+                    <div className="rounded-2xl border border-white/5 bg-slate-800/60 p-4">
+
+                      <div className="mb-2 flex items-center gap-2 text-slate-400">
+                        <Activity size={15} />
+                        <span className="text-xs">
+                          Duration
+                        </span>
+                      </div>
+
+                      <p className="text-sm font-semibold text-white">
+                        {getSessionDuration()}
+                      </p>
+
+                      <p className="mt-1 text-xs text-slate-500">
+                        Session time
+                      </p>
+
+                    </div>
+
+
+                    <div className="rounded-2xl border border-white/5 bg-slate-800/60 p-4">
+
+                      <div className="mb-2 flex items-center gap-2 text-slate-400">
+                        <MapPin size={15} />
+                        <span className="text-xs">
+                          Location
+                        </span>
+                      </div>
+
+                      <p className="text-sm font-semibold text-white">
+                        {location ? 'Available' : 'Waiting'}
+                      </p>
+
+                      <p className="mt-1 text-xs text-slate-500">
+                        {location
+                          ? `${location.latitude.toFixed(4)}, ${location.longitude.toFixed(4)}`
+                          : 'Location not available'}
+                      </p>
+
+                    </div>
+
+                  </div>
+                )}
+
+
+                {/* Safety button */}
+
+                <div className="mt-6">
+
+                  <button
+                    type="button"
+                    onClick={handleSafetyToggle}
+                    disabled={loading}
+                    className={`flex w-full items-center justify-center gap-3 rounded-2xl px-5 py-4 text-sm font-bold transition disabled:cursor-not-allowed disabled:opacity-60 ${
+                      isSafetyActive
+                        ? 'border border-red-500/30 bg-red-500/10 text-red-300 hover:bg-red-500/20'
+                        : 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                    }`}
+                  >
+
+                    {loading ? (
+                      <>
+                        <RefreshCw
+                          size={18}
+                          className="animate-spin"
+                        />
+
+                        Processing...
+                      </>
+                    ) : isSafetyActive ? (
+                      <>
+                        <ShieldCheck size={19} />
+
+                        End Safety Session
+                      </>
+                    ) : (
+                      <>
+                        <ShieldCheck size={19} />
+
+                        Start Safety Session
+                      </>
+                    )}
+
+                  </button>
+
+                </div>
+
+
+                {/* Session note */}
+
+                <div className="mt-4 flex items-start gap-3 rounded-2xl border border-white/5 bg-slate-800/40 p-4">
+
+                  <LockKeyhole
+                    size={17}
+                    className="mt-0.5 shrink-0 text-slate-400"
+                  />
+
+                  <p className="text-xs leading-5 text-slate-400">
+                    Your location is used only for safety features
+                    during an active session. You can stop the session
+                    at any time.
+                  </p>
+
+                </div>
+
+              </div>
+
+            </div>
+
+
+            {/* SOS Card */}
+
+            <div>
+
+              <div className="h-full rounded-3xl border border-red-500/20 bg-gradient-to-br from-red-950/50 to-slate-900 p-5 shadow-xl sm:p-6">
+
+                <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-red-500/10 text-red-400">
+                  <Siren size={25} />
+                </div>
+
+                <h3 className="mt-5 text-lg font-bold">
+                  Emergency SOS
+                </h3>
+
+                <p className="mt-2 text-xs leading-5 text-slate-400">
+                  Send an emergency alert to your trusted contacts
+                  with your current location.
+                </p>
+
+
+                <button
+                  type="button"
+                  onClick={handleSOSClick}
+                  disabled={sosLoading}
+                  className="mt-6 flex w-full items-center justify-center gap-2 rounded-2xl bg-red-500 px-5 py-4 text-sm font-bold text-white transition hover:bg-red-400 disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  <Siren size={18} />
+                  Send SOS Alert
+                </button>
+
+
+                <div className="mt-4 flex items-center gap-2 text-xs text-slate-500">
+                  <LockKeyhole size={13} />
+                  Emergency contacts will be notified
+                </div>
+
+              </div>
+
+            </div>
+
+          </div>
+
         </section>
 
-        <footer className="text-center text-xs text-slate-400 py-5">
-          Spheriva — Your Safety, Your Control.
+
+        {/* Quick Actions */}
+
+        <section className="mb-6">
+
+          <div className="mb-4 flex items-center justify-between">
+
+            <div>
+              <h2 className="text-lg font-bold">
+                Quick Actions
+              </h2>
+
+              <p className="mt-1 text-xs text-slate-500">
+                Access important safety features quickly.
+              </p>
+            </div>
+
+          </div>
+
+
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+
+            <button
+              type="button"
+              onClick={openTrustedContacts}
+              className="group rounded-2xl border border-white/10 bg-slate-900 p-4 text-left transition hover:-translate-y-0.5 hover:border-white/20 hover:bg-slate-800"
+            >
+
+              <div className="flex items-center justify-between">
+
+                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-500/10 text-blue-400">
+                  <Users size={19} />
+                </div>
+
+                <ChevronRight
+                  size={17}
+                  className="text-slate-600 transition group-hover:translate-x-1 group-hover:text-slate-300"
+                />
+
+              </div>
+
+              <p className="mt-4 text-sm font-semibold">
+                Trusted Contacts
+              </p>
+
+              <p className="mt-1 text-xs text-slate-500">
+                Manage your emergency circle
+              </p>
+
+            </button>
+
+
+            <button
+              type="button"
+              onClick={openSessionHistory}
+              className="group rounded-2xl border border-white/10 bg-slate-900 p-4 text-left transition hover:-translate-y-0.5 hover:border-white/20 hover:bg-slate-800"
+            >
+
+              <div className="flex items-center justify-between">
+
+                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-purple-500/10 text-purple-400">
+                  <Clock3 size={19} />
+                </div>
+
+                <ChevronRight
+                  size={17}
+                  className="text-slate-600 transition group-hover:translate-x-1 group-hover:text-slate-300"
+                />
+
+              </div>
+
+              <p className="mt-4 text-sm font-semibold">
+                Session History
+              </p>
+
+              <p className="mt-1 text-xs text-slate-500">
+                View previous safety sessions
+              </p>
+
+            </button>
+
+
+            <button
+              type="button"
+              onClick={openDashboard}
+              className="group rounded-2xl border border-white/10 bg-slate-900 p-4 text-left transition hover:-translate-y-0.5 hover:border-white/20 hover:bg-slate-800"
+            >
+
+              <div className="flex items-center justify-between">
+
+                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-cyan-500/10 text-cyan-400">
+                  <Navigation size={19} />
+                </div>
+
+                <ChevronRight
+                  size={17}
+                  className="text-slate-600 transition group-hover:translate-x-1 group-hover:text-slate-300"
+                />
+
+              </div>
+
+              <p className="mt-4 text-sm font-semibold">
+                Safety Dashboard
+              </p>
+
+              <p className="mt-1 text-xs text-slate-500">
+                Open your safety dashboard
+              </p>
+
+            </button>
+
+
+            <button
+              type="button"
+              onClick={openProfile}
+              className="group rounded-2xl border border-white/10 bg-slate-900 p-4 text-left transition hover:-translate-y-0.5 hover:border-white/20 hover:bg-slate-800"
+            >
+
+              <div className="flex items-center justify-between">
+
+                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-500/10 text-amber-400">
+                  <Phone size={19} />
+                </div>
+
+                <ChevronRight
+                  size={17}
+                  className="text-slate-600 transition group-hover:translate-x-1 group-hover:text-slate-300"
+                />
+
+              </div>
+
+              <p className="mt-4 text-sm font-semibold">
+                Profile
+              </p>
+
+              <p className="mt-1 text-xs text-slate-500">
+                Manage your account
+              </p>
+
+            </button>
+
+          </div>
+
+        </section>
+                {/* Location Status */}
+
+        <section className="mb-6">
+
+          <div className="rounded-3xl border border-white/10 bg-slate-900 p-5 sm:p-6">
+
+            <div className="flex flex-col gap-5 sm:flex-row sm:items-center sm:justify-between">
+
+              <div className="flex items-start gap-4">
+
+                <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-cyan-500/10 text-cyan-400">
+                  <MapPin size={23} />
+                </div>
+
+                <div>
+
+                  <h3 className="text-sm font-bold">
+                    Current Location
+                  </h3>
+
+                  <p className="mt-1 text-xs leading-5 text-slate-500">
+                    Your latest available location for safety tracking.
+                  </p>
+
+                </div>
+
+              </div>
+
+
+              <button
+                type="button"
+                onClick={getCurrentLocation}
+                disabled={locationLoading}
+                className="flex items-center justify-center gap-2 rounded-xl border border-white/10 bg-white/5 px-4 py-2.5 text-xs font-semibold text-slate-200 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+
+                {locationLoading ? (
+                  <>
+                    <RefreshCw
+                      size={15}
+                      className="animate-spin"
+                    />
+
+                    Getting location...
+                  </>
+                ) : (
+                  <>
+                    <Navigation size={15} />
+
+                    Refresh Location
+                  </>
+                )}
+
+              </button>
+
+            </div>
+
+
+            {location ? (
+
+              <div className="mt-5 grid gap-3 sm:grid-cols-2">
+
+                <div className="rounded-2xl border border-white/5 bg-slate-800/50 p-4">
+
+                  <p className="text-xs text-slate-500">
+                    Latitude
+                  </p>
+
+                  <p className="mt-1 font-mono text-sm text-slate-200">
+                    {location.latitude.toFixed(6)}
+                  </p>
+
+                </div>
+
+
+                <div className="rounded-2xl border border-white/5 bg-slate-800/50 p-4">
+
+                  <p className="text-xs text-slate-500">
+                    Longitude
+                  </p>
+
+                  <p className="mt-1 font-mono text-sm text-slate-200">
+                    {location.longitude.toFixed(6)}
+                  </p>
+
+                </div>
+
+              </div>
+
+            ) : (
+
+              <div className="mt-5 rounded-2xl border border-dashed border-white/10 bg-slate-800/30 p-5 text-center">
+
+                <MapPin
+                  size={22}
+                  className="mx-auto text-slate-600"
+                />
+
+                <p className="mt-2 text-xs text-slate-500">
+                  Current location is not available.
+                </p>
+
+              </div>
+
+            )}
+
+          </div>
+
+        </section>
+
+
+        {/* Trusted Contacts */}
+
+        <section className="mb-6">
+
+          <div className="rounded-3xl border border-white/10 bg-slate-900 p-5 sm:p-6">
+
+            <div className="flex items-center justify-between gap-4">
+
+              <div>
+
+                <div className="flex items-center gap-2">
+
+                  <Users
+                    size={18}
+                    className="text-blue-400"
+                  />
+
+                  <h3 className="text-sm font-bold">
+                    Trusted Contacts
+                  </h3>
+
+                </div>
+
+                <p className="mt-1 text-xs text-slate-500">
+                  People who can receive your emergency alerts.
+                </p>
+
+              </div>
+
+
+              <button
+                type="button"
+                onClick={openTrustedContacts}
+                className="text-xs font-semibold text-blue-400 transition hover:text-blue-300"
+              >
+                Manage
+              </button>
+
+            </div>
+
+
+            {trustedContacts.length > 0 ? (
+
+              <div className="mt-5 grid gap-3 sm:grid-cols-2">
+
+                {trustedContacts.slice(0, 4).map((contact) => (
+
+                  <div
+                    key={contact._id || contact.id}
+                    className="flex items-center gap-3 rounded-2xl border border-white/5 bg-slate-800/50 p-4"
+                  >
+
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-blue-500/10 text-sm font-bold text-blue-300">
+
+                      {(
+                        contact.name ||
+                        contact.contactName ||
+                        'C'
+                      )
+                        .charAt(0)
+                        .toUpperCase()}
+
+                    </div>
+
+
+                    <div className="min-w-0 flex-1">
+
+                      <p className="truncate text-sm font-semibold text-slate-200">
+                        {contact.name ||
+                          contact.contactName ||
+                          'Trusted Contact'}
+                      </p>
+
+                      <p className="mt-1 truncate text-xs text-slate-500">
+                        {contact.phone ||
+                          contact.phoneNumber ||
+                          contact.email ||
+                          'Contact information available'}
+                      </p>
+
+                    </div>
+
+
+                    <CheckCircle2
+                      size={17}
+                      className="shrink-0 text-emerald-400"
+                    />
+
+                  </div>
+
+                ))}
+
+              </div>
+
+            ) : (
+
+              <div className="mt-5 rounded-2xl border border-dashed border-white/10 bg-slate-800/30 p-6 text-center">
+
+                <Users
+                  size={24}
+                  className="mx-auto text-slate-600"
+                />
+
+                <p className="mt-2 text-xs font-medium text-slate-400">
+                  No trusted contacts added yet.
+                </p>
+
+                <button
+                  type="button"
+                  onClick={openTrustedContacts}
+                  className="mt-3 text-xs font-semibold text-blue-400 hover:text-blue-300"
+                >
+                  Add Trusted Contact
+                </button>
+
+              </div>
+
+            )}
+
+          </div>
+
+        </section>
+
+
+        {/* Safety Information */}
+
+        <section className="mb-6">
+
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+
+            <div className="rounded-2xl border border-white/10 bg-slate-900 p-5">
+
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-500/10 text-emerald-400">
+                <ShieldCheck size={19} />
+              </div>
+
+              <h4 className="mt-4 text-sm font-semibold">
+                Safety Tracking
+              </h4>
+
+              <p className="mt-1 text-xs leading-5 text-slate-500">
+                Keep your safety session active while travelling
+                or during situations where you need extra security.
+              </p>
+
+            </div>
+
+
+            <div className="rounded-2xl border border-white/10 bg-slate-900 p-5">
+
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-red-500/10 text-red-400">
+                <Siren size={19} />
+              </div>
+
+              <h4 className="mt-4 text-sm font-semibold">
+                Emergency SOS
+              </h4>
+
+              <p className="mt-1 text-xs leading-5 text-slate-500">
+                Send an emergency alert quickly when you are
+                in a situation that requires immediate help.
+              </p>
+
+            </div>
+
+
+            <div className="rounded-2xl border border-white/10 bg-slate-900 p-5">
+
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-500/10 text-blue-400">
+                <Users size={19} />
+              </div>
+
+              <h4 className="mt-4 text-sm font-semibold">
+                Trusted Circle
+              </h4>
+
+              <p className="mt-1 text-xs leading-5 text-slate-500">
+                Your selected contacts can be notified when
+                an emergency alert is triggered.
+              </p>
+
+            </div>
+
+          </div>
+
+        </section>
+
+
+        {/* SOS Confirmation Modal */}
+
+        {showSOSConfirm && (
+
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+
+            <div className="w-full max-w-md rounded-3xl border border-red-500/20 bg-slate-900 p-6 shadow-2xl">
+
+              <div className="flex items-start gap-4">
+
+                <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-red-500/10 text-red-400">
+                  <Siren size={24} />
+                </div>
+
+                <div>
+
+                  <h3 className="text-lg font-bold">
+                    Send Emergency SOS?
+                  </h3>
+
+                  <p className="mt-2 text-xs leading-5 text-slate-400">
+                    This will send an emergency alert to your
+                    trusted contacts. Your available location
+                    will also be included.
+                  </p>
+
+                </div>
+
+              </div>
+
+
+              <div className="mt-6 rounded-2xl border border-red-500/10 bg-red-500/5 p-4">
+
+                <div className="flex items-start gap-3">
+
+                  <AlertTriangle
+                    size={17}
+                    className="mt-0.5 shrink-0 text-red-400"
+                  />
+
+                  <p className="text-xs leading-5 text-red-200/80">
+                    Only confirm this if you genuinely need
+                    emergency assistance.
+                  </p>
+
+                </div>
+
+              </div>
+
+
+              <div className="mt-6 grid grid-cols-2 gap-3">
+
+                <button
+                  type="button"
+                  onClick={cancelSOS}
+                  disabled={sosLoading}
+                  className="rounded-2xl border border-white/10 bg-white/5 px-4 py-3 text-sm font-semibold text-slate-300 transition hover:bg-white/10 disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+
+
+                <button
+                  type="button"
+                  onClick={sendEmergencyAlert}
+                  disabled={sosLoading}
+                  className="flex items-center justify-center gap-2 rounded-2xl bg-red-500 px-4 py-3 text-sm font-bold text-white transition hover:bg-red-400 disabled:cursor-not-allowed disabled:opacity-60"
+                >
+
+                  {sosLoading ? (
+                    <>
+                      <RefreshCw
+                        size={16}
+                        className="animate-spin"
+                      />
+
+                      Sending...
+                    </>
+                  ) : (
+                    <>
+                      <Siren size={16} />
+
+                      Confirm SOS
+                    </>
+                  )}
+
+                </button>
+
+              </div>
+
+            </div>
+
+          </div>
+
+        )}
+                {/* Footer */}
+
+        <footer className="border-t border-white/10 py-6 text-center">
+
+          <div className="flex items-center justify-center gap-2 text-xs text-slate-500">
+
+            <ShieldCheck size={14} />
+
+            <span>
+              Spheriva — Your Safety, Your Control.
+            </span>
+
+          </div>
+
+          <p className="mt-2 text-[11px] text-slate-600">
+            Stay connected. Stay protected.
+          </p>
+
         </footer>
 
       </main>
+
     </div>
   );
 };

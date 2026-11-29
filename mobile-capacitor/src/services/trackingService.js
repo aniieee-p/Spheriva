@@ -1914,6 +1914,11 @@ export async function retryCleanup({ skipBackendEnd = false } = {}) {
 
   // STEP 4: Attempt removal
   const watcherId = trackingState.stuckWatcherId;
+  console.log('🧹 Retry cleanup watcher:', {
+  stuckWatcherId: trackingState.stuckWatcherId,
+  activeWatcherId: trackingState.activeWatcherId,
+  sessionState: trackingState.sessionState,
+});
   let removalSucceeded = false;
 
   try {
@@ -2456,6 +2461,13 @@ function processLocationUpdate(location, error) {
 }
 
 function queueLocationUpload(location, timestamp) {
+  console.log('📍 Location upload check:', {
+  acceptingLocationUploads: trackingState.acceptingLocationUploads,
+  sessionState: trackingState.sessionState,
+  activeSessionId: trackingState.activeSessionId,
+  latitude: location?.latitude,
+  longitude: location?.longitude,
+});
   if (
     !trackingState.acceptingLocationUploads ||
     trackingState.sessionState !== SessionState.ACTIVE ||

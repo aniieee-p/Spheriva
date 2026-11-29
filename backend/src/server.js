@@ -30,10 +30,13 @@ app.use('/api/calls', require('./routes/call.routes'));
 // Error handling middleware
 app.use((err, req, res, next) => {
   console.error(err.stack);
+
   res.status(err.status || 500).json({
     success: false,
     message: err.message || 'Internal Server Error',
-    ...(process.env.NODE_ENV === 'development' && { stack: err.stack })
+    ...(process.env.NODE_ENV === 'development' && {
+      stack: err.stack
+    })
   });
 });
 
@@ -50,15 +53,21 @@ const PORT = process.env.PORT || 5000;
 const startServer = async () => {
   await connectDB();
 
-  return app.listen(PORT, () => {
+  // Listen on all network interfaces
+  return app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on port ${PORT}`);
     console.log(`Environment: ${process.env.NODE_ENV || 'development'}`);
+    console.log(`Network: http://0.0.0.0:${PORT}`);
   });
 };
 
 if (require.main === module) {
   startServer().catch((error) => {
-    console.error('Backend startup failed; server will not accept requests:', error);
+    console.error(
+      'Backend startup failed; server will not accept requests:',
+      error
+    );
+
     process.exitCode = 1;
   });
 }

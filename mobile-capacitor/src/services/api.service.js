@@ -16,13 +16,18 @@ const apiClient = axios.create({
   },
 });
 
-// Request interceptor - Add auth token to requests
+// ============================================================
+// REQUEST INTERCEPTOR
+// ============================================================
+
 apiClient.interceptors.request.use(
   async (config) => {
     const token = await storageService.getToken();
+
     if (token) {
       config.headers.Authorization = `Bearer ${token}`;
     }
+
     return config;
   },
   (error) => {
@@ -30,11 +35,15 @@ apiClient.interceptors.request.use(
   }
 );
 
-// Response interceptor - Handle common response scenarios
+// ============================================================
+// RESPONSE INTERCEPTOR
+// ============================================================
+
 apiClient.interceptors.response.use(
   (response) => {
     return response.data;
   },
+
   async (error) => {
     if (error.response) {
       const { status, data } = error.response;
@@ -42,7 +51,9 @@ apiClient.interceptors.response.use(
       // Defer auth cleanup so active tracking can be stopped first.
       if (status === 401) {
         if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('spheriva:unauthorized'));
+          window.dispatchEvent(
+            new CustomEvent('spheriva:unauthorized')
+          );
         }
       }
 
@@ -56,7 +67,9 @@ apiClient.interceptors.response.use(
     // No response received: timeout or network error
     if (error.request) {
       const timedOut =
-        error.code === 'ECONNABORTED' || /timeout/i.test(error.message || '');
+        error.code === 'ECONNABORTED' ||
+        /timeout/i.test(error.message || '');
+
       return Promise.reject({
         status: 0,
         code: error.code,
@@ -73,32 +86,47 @@ apiClient.interceptors.response.use(
   }
 );
 
-/**
- * API Service Methods
- */
+// ============================================================
+// API SERVICE METHODS
+// ============================================================
+
 export const apiService = {
-  // ==================== Authentication ====================
-  
+
+  // ==================== AUTHENTICATION ====================
+
   register: async (userData) => {
-    return await apiClient.post(API_CONFIG.ENDPOINTS.AUTH.REGISTER, userData);
+    return await apiClient.post(
+      API_CONFIG.ENDPOINTS.AUTH.REGISTER,
+      userData
+    );
   },
 
   login: async (credentials) => {
-    return await apiClient.post(API_CONFIG.ENDPOINTS.AUTH.LOGIN, credentials);
+    return await apiClient.post(
+      API_CONFIG.ENDPOINTS.AUTH.LOGIN,
+      credentials
+    );
   },
 
   getMe: async () => {
-    return await apiClient.get(API_CONFIG.ENDPOINTS.AUTH.ME);
+    return await apiClient.get(
+      API_CONFIG.ENDPOINTS.AUTH.ME
+    );
   },
 
   updateProfile: async (userData) => {
-    return await apiClient.put(API_CONFIG.ENDPOINTS.AUTH.UPDATE_PROFILE, userData);
+    return await apiClient.put(
+      API_CONFIG.ENDPOINTS.AUTH.UPDATE_PROFILE,
+      userData
+    );
   },
 
-  // ==================== Real Calling ====================
+  // ==================== REAL CALLING ====================
 
   getCallingToken: async () => {
-    return await apiClient.get(API_CONFIG.ENDPOINTS.CALLING.TOKEN);
+    return await apiClient.get(
+      API_CONFIG.ENDPOINTS.CALLING.TOKEN
+    );
   },
 
   resolveCallingContact: async (contactId) => {
@@ -115,7 +143,6 @@ export const apiService = {
     );
   },
 
-
   // End real voice/video call for both participants
   endRealCall: async (callId, callType) => {
     return await apiClient.post(
@@ -124,57 +151,129 @@ export const apiService = {
     );
   },
 
+  // ==================== SAFETY SESSIONS ====================
 
-  // ==================== Safety Sessions ====================
-  
   createSession: async (sessionData) => {
-    return await apiClient.post(API_CONFIG.ENDPOINTS.SESSION.CREATE, sessionData);
+    return await apiClient.post(
+      API_CONFIG.ENDPOINTS.SESSION.CREATE,
+      sessionData
+    );
   },
 
   getActiveSession: async () => {
-    return await apiClient.get(API_CONFIG.ENDPOINTS.SESSION.ACTIVE);
+    return await apiClient.get(
+      API_CONFIG.ENDPOINTS.SESSION.ACTIVE
+    );
   },
 
   updateSessionLocation: async (sessionId, location) => {
-    const url = API_CONFIG.ENDPOINTS.SESSION.LOCATION.replace(':id', sessionId);
+    const url =
+      API_CONFIG.ENDPOINTS.SESSION.LOCATION.replace(
+        ':id',
+        sessionId
+      );
+
     return await apiClient.post(url, location);
   },
 
   getSessions: async () => {
-    return await apiClient.get(API_CONFIG.ENDPOINTS.SESSION.GET_ALL);
+    return await apiClient.get(
+      API_CONFIG.ENDPOINTS.SESSION.GET_ALL
+    );
   },
 
   getSession: async (sessionId) => {
-    const url = API_CONFIG.ENDPOINTS.SESSION.GET_ONE.replace(':id', sessionId);
+    const url =
+      API_CONFIG.ENDPOINTS.SESSION.GET_ONE.replace(
+        ':id',
+        sessionId
+      );
+
     return await apiClient.get(url);
   },
 
   updateSession: async (sessionId, updateData) => {
-    const url = API_CONFIG.ENDPOINTS.SESSION.UPDATE.replace(':id', sessionId);
+    const url =
+      API_CONFIG.ENDPOINTS.SESSION.UPDATE.replace(
+        ':id',
+        sessionId
+      );
+
     return await apiClient.put(url, updateData);
   },
 
+  // IMPORTANT:
+  // Backend route:
+  // PATCH /api/sessions/:id/end
   endSession: async (sessionId) => {
-    const url = API_CONFIG.ENDPOINTS.SESSION.END.replace(':id', sessionId);
+    const url =
+      API_CONFIG.ENDPOINTS.SESSION.END.replace(
+        ':id',
+        sessionId
+      );
+
     return await apiClient.patch(url);
   },
 
-  // ==================== Emergency & Contacts ====================
-  
+  // ==================== EMERGENCY & CONTACTS ====================
+
   sendEmergencyAlert: async (alertData) => {
-    return await apiClient.post(API_CONFIG.ENDPOINTS.EMERGENCY.ALERT, alertData);
+    return await apiClient.post(
+      API_CONFIG.ENDPOINTS.EMERGENCY.SOS,
+      alertData
+    );
   },
 
+  // ==================== SOS ====================
+
+  createSOS: async (sosData) => {
+    return await apiClient.post(
+      '/sos',
+      sosData
+    );
+  },
+
+  getActiveSOS: async () => {
+    return await apiClient.get(
+      '/sos/active'
+    );
+  },
+
+  acknowledgeSOS: async (sosId) => {
+    return await apiClient.patch(
+      `/sos/${sosId}/acknowledge`
+    );
+  },
+
+  resolveSOS: async (sosId) => {
+    return await apiClient.patch(
+      `/sos/${sosId}/resolve`
+    );
+  },
+
+  cancelSOS: async (sosId) => {
+    return await apiClient.patch(
+      `/sos/${sosId}/cancel`
+    );
+  },
+
+  // ==================== EMERGENCY CONTACTS ====================
+
   getEmergencyContacts: async () => {
-    return await apiClient.get(API_CONFIG.ENDPOINTS.EMERGENCY.CONTACTS);
+    return await apiClient.get(
+      API_CONFIG.ENDPOINTS.EMERGENCY.CONTACTS
+    );
   },
 
   addEmergencyContact: async (contactData) => {
-    return await apiClient.post(API_CONFIG.ENDPOINTS.EMERGENCY.CONTACTS, contactData);
+    return await apiClient.post(
+      API_CONFIG.ENDPOINTS.EMERGENCY.CONTACTS,
+      contactData
+    );
   },
 
   updateEmergencyContact: async (contactId, contactData) => {
-    return await apiClient.patch(
+    return await apiClient.put(
       `${API_CONFIG.ENDPOINTS.EMERGENCY.CONTACTS}/${contactId}`,
       contactData
     );
@@ -186,7 +285,5 @@ export const apiService = {
     );
   },
 };
-
-
 
 export default apiService;
