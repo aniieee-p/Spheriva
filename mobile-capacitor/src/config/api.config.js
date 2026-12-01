@@ -30,6 +30,13 @@ export const API_CONFIG = {
       END: '/sessions/:id/end',
     },
 
+    CALLING: {
+      TOKEN: '/calls/token',
+      RESOLVE: '/calls/resolve',
+      CREATE: '/calls',
+      END: '/calls/end',
+    },
+
     EMERGENCY: {
       // SOS alert endpoint (POST /api/sos)
       ALERT: '/sos',

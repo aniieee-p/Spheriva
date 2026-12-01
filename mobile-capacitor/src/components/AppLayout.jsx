@@ -19,7 +19,7 @@ export default function AppLayout() {
 
   // HomeScreen has its own full-page layout with internal navigation.
   // Hide the bottom tab bar on that route to avoid duplicate navigation.
-  const hideBottomNav = ['/home', '/home-old'].includes(location.pathname);
+  const hideBottomNav = ['/home', '/home-old', '/fake-call', '/fake-call/incoming', '/fake-call/active', '/real-calling'].includes(location.pathname);
 
   return (
     <div className={`min-h-screen bg-gray-100 ${hideBottomNav ? '' : 'pb-20'}`}>

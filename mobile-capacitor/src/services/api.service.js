@@ -131,6 +131,24 @@ export const apiService = {
     return await apiClient.patch(url);
   },
 
+  // ==================== Real Calling ====================
+
+  getCallingToken: async () => {
+    return await apiClient.get(API_CONFIG.ENDPOINTS.CALLING.TOKEN);
+  },
+
+  resolveCallingContact: async (contactId) => {
+    return await apiClient.post(API_CONFIG.ENDPOINTS.CALLING.RESOLVE, { contactId });
+  },
+
+  createRealCall: async (contactId, type) => {
+    return await apiClient.post(API_CONFIG.ENDPOINTS.CALLING.CREATE, { contactId, type });
+  },
+
+  endRealCall: async (callId, callType) => {
+    return await apiClient.post(API_CONFIG.ENDPOINTS.CALLING.END, { callId, callType });
+  },
+
   // ==================== Emergency & Contacts ====================
 
   sendEmergencyAlert: async (alertData) => {

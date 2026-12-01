@@ -58,4 +58,17 @@
     <!-- Foreground service for background location tracking -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+
+    <!-- Audio/Video calling permissions -->
+    <!-- Microphone for real voice and video calls -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Camera for real video calls -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Audio routing (speaker, earpiece, headset) -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- Bluetooth audio routing: legacy permission for Android < 12 -->
+    <uses-permission android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
+    <!-- Bluetooth audio routing: required from Android 12 (API 31+) -->
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
 </manifest>

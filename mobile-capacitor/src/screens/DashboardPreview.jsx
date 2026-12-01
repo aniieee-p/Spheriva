@@ -54,7 +54,7 @@ const navigationItems = [
   {
     title: 'Calling Center',
     icon: Phone,
-    comingSoon: true,
+    path: '/real-calling',
   },
   {
     title: 'Location & Journey',
@@ -84,28 +84,28 @@ const quickActions = [
     title: 'Real Call',
     description: 'Voice calling',
     icon: Phone,
-    comingSoon: true,
+    path: '/real-calling',
     color: 'teal',
   },
   {
     title: 'Real Video Call',
     description: 'Secure video calls',
     icon: Video,
-    comingSoon: true,
+    path: '/real-calling',
     color: 'blue',
   },
   {
     title: 'Fake Call',
     description: 'Simulated incoming call',
     icon: VenetianMask,
-    comingSoon: true,
+    path: '/fake-call',
     color: 'rose',
   },
   {
     title: 'Fake Video Call',
     description: 'Video call simulation',
     icon: Video,
-    comingSoon: true,
+    path: '/fake-call',
     color: 'rose',
   },
   {
