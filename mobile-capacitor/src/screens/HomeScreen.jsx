@@ -1,18 +1,37 @@
 /**
- * Home Screen
- * Main dashboard after login - shows safety session controls
+ * Home Screen — Safety Control Center
+ *
+ * Redesigned professional UI wrapping the original Module 1
+ * safety session lifecycle and tracking handlers verbatim.
+ * SOS remains a placeholder pending backend integration.
  */
 
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { startSafetySession, stopSafetySession, getSafetySessionStatus } from '../services/trackingService';
+import {
+  startSafetySession,
+  stopSafetySession,
+  getSafetySessionStatus,
+} from '../services/trackingService';
+
+import {
+  ShieldCheck,
+  Siren,
+  Navigation,
+  AlertTriangle,
+  CheckCircle2,
+  Users,
+  UserRound,
+  RefreshCw,
+  Activity,
+} from 'lucide-react';
 
 const HomeScreen = () => {
   const navigate = useNavigate();
   const { user, logout } = useAuth();
 
-  // Session state
+  // ── Session state ────────────────────────────────────────────────────────
   const [sessionActive, setSessionActive] = useState(false);
   const [cleanupPending, setCleanupPending] = useState(false);
   const [locationSyncPending, setLocationSyncPending] = useState(false);
@@ -22,7 +41,7 @@ const HomeScreen = () => {
   const [permissionWarning, setPermissionWarning] = useState(null);
   const [successMessage, setSuccessMessage] = useState(null);
 
-  // Check for active session on mount and when component becomes visible
+  // ── Check session status on mount and visibility change ──────────────────
   useEffect(() => {
     const checkSessionStatus = () => {
       const status = getSafetySessionStatus();
@@ -59,20 +78,18 @@ const HomeScreen = () => {
       }
     };
 
-    // Check on mount
     checkSessionStatus();
 
-    // Check when returning to this screen (optional: add visibility listener)
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         checkSessionStatus();
       }
     };
 
-    document.addEventListener('visibilitychange', handleVisibilityChange);
     const handleLocationSyncState = (event) => {
       setLocationSyncPending(event.detail?.pending === true);
     };
+
     const handleBackgroundPermissionReturn = (event) => {
       const { readyToStart, note } = event.detail || {};
       if (readyToStart) {
@@ -83,22 +100,19 @@ const HomeScreen = () => {
         setError(note || 'Background location is still required. Enable it in Android settings, then try again.');
       }
     };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('spheriva:location-sync-state', handleLocationSyncState);
-    window.addEventListener(
-      'spheriva:background-permission-return',
-      handleBackgroundPermissionReturn
-    );
+    window.addEventListener('spheriva:background-permission-return', handleBackgroundPermissionReturn);
 
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('spheriva:location-sync-state', handleLocationSyncState);
-      window.removeEventListener(
-        'spheriva:background-permission-return',
-        handleBackgroundPermissionReturn
-      );
+      window.removeEventListener('spheriva:background-permission-return', handleBackgroundPermissionReturn);
     };
   }, []);
 
+  // ── Logout ───────────────────────────────────────────────────────────────
   const handleLogout = async () => {
     const result = await logout();
     if (!result?.success) {
@@ -108,6 +122,7 @@ const HomeScreen = () => {
     navigate('/login');
   };
 
+  // ── Start safety session ─────────────────────────────────────────────────
   const handleStartSession = async () => {
     setLoading(true);
     setError(null);
@@ -119,7 +134,7 @@ const HomeScreen = () => {
         userId: user?.id || user?._id,
         backgroundMessage: `${user?.name || 'User'} is being tracked for safety`,
         backgroundTitle: 'Spheriva Safety Session Active',
-        distanceFilter: 10 // Update every 10 meters
+        distanceFilter: 10,
       });
 
       if (result.success) {
@@ -131,12 +146,12 @@ const HomeScreen = () => {
         setTimeout(() => setSuccessMessage(null), 3000);
       } else {
         setSessionActive(false);
-        const needsCleanup = result.cleanupPending === true ||
+        const needsCleanup =
+          result.cleanupPending === true ||
           result.backendCleanupPending === true ||
           result.watcherCleanupPending === true;
         setCleanupPending(needsCleanup);
         setSessionId(result.sessionId || null);
-        // Handle specific error reasons
         let errorMsg = 'Failed to start safety session';
         if (result.reason === 'invalid_options') {
           errorMsg = 'Invalid session options: ' + result.errors.join(', ');
@@ -150,8 +165,10 @@ const HomeScreen = () => {
           errorMsg = result.note || 'Previous session cleanup required. Please retry cleanup.';
         } else if (result.reason === 'invalid_state') {
           errorMsg = result.note || `Cannot start session in current state: ${result.currentState}`;
-        } else if (result.reason === 'backend_create_result_unknown' ||
-                   result.reason === 'backend_session_id_unknown') {
+        } else if (
+          result.reason === 'backend_create_result_unknown' ||
+          result.reason === 'backend_session_id_unknown'
+        ) {
           errorMsg = 'The server may have created a session but its ID was not received. Another session is blocked until the backend can look it up.';
         } else if (result.reason === 'watcher_id_unavailable') {
           errorMsg = 'A previous watcher may still be running, but its ID was not saved and the plugin cannot list watchers. Do not start another session.';
@@ -182,6 +199,7 @@ const HomeScreen = () => {
     }
   };
 
+  // ── Stop safety session ──────────────────────────────────────────────────
   const handleStopSession = async () => {
     setLoading(true);
     setError(null);
@@ -203,7 +221,8 @@ const HomeScreen = () => {
         setTimeout(() => setSuccessMessage(null), 3000);
       } else {
         setSessionActive(false);
-        const needsCleanup = result.cleanupPending === true ||
+        const needsCleanup =
+          result.cleanupPending === true ||
           result.backendCleanupPending === true ||
           result.watcherCleanupPending === true ||
           result.reason === 'watcher_removal_failed';
@@ -248,191 +267,254 @@ const HomeScreen = () => {
     }
   };
 
+  // ── Derived display values ───────────────────────────────────────────────
+  const sessionStatusLabel = cleanupPending
+    ? 'Cleanup Pending'
+    : sessionActive
+    ? 'Tracking Active'
+    : 'Session Inactive';
+
+  const sessionStatusClass = cleanupPending
+    ? 'bg-amber-100 text-amber-800'
+    : sessionActive
+    ? 'bg-teal-100 text-teal-800'
+    : 'bg-slate-100 text-slate-600';
+
+  // ── Redesigned Safety Control Center UI ─────────────────────────────────
   return (
-    <div className="min-h-screen bg-gray-100">
-      {/* Header */}
-      <div className="bg-gradient-to-r from-blue-600 to-purple-600 text-white p-6 shadow-lg">
-        <div className="flex justify-between items-center">
-          <div>
-            <h1 className="text-2xl font-bold">Spheriva</h1>
-            <p className="text-sm opacity-90">Your Safety Companion</p>
+    <div className="min-h-screen bg-[#F5F7FA] text-slate-900">
+
+      {/* ── Header ── */}
+      <header className="bg-[#0B1423] text-white">
+        <div className="max-w-6xl mx-auto px-5 sm:px-8 py-5 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-4">
+            <button
+              type="button"
+              onClick={() => navigate('/home')}
+              className="inline-flex items-center gap-1.5 text-sm text-slate-300 hover:text-white transition"
+            >
+              <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
+              </svg>
+              Dashboard
+            </button>
+
+            <div className="hidden sm:flex items-center gap-2">
+              <ShieldCheck size={22} className="text-teal-400" />
+              <span className="font-extrabold tracking-widest text-base">SPHERIVA</span>
+            </div>
           </div>
+
           <button
+            type="button"
             onClick={handleLogout}
-            className="bg-white/20 hover:bg-white/30 px-4 py-2 rounded-lg text-sm font-medium transition"
+            className="text-sm text-slate-300 hover:text-white font-medium transition"
           >
             Logout
           </button>
         </div>
-      </div>
+      </header>
 
-      {/* User Info Card */}
-      <div className="p-4">
-        <div className="bg-white rounded-xl shadow-md p-6 mb-4">
-          <h2 className="text-xl font-bold text-gray-800 mb-2">
-            Welcome, {user?.name || 'User'}!
-          </h2>
-          <p className="text-gray-600 text-sm">{user?.email}</p>
-          <p className="text-gray-600 text-sm">{user?.phoneNumber}</p>
-        </div>
+      <main className="max-w-6xl mx-auto px-5 sm:px-8 py-8 space-y-6">
 
-        {/* Safety Session Card */}
-        <div className="bg-white rounded-xl shadow-md p-6 mb-4">
-          <h3 className="text-lg font-bold text-gray-800 mb-4">Safety Session</h3>
+        {/* ── Page intro ── */}
+        <section>
+          <p className="flex items-center gap-2 text-teal-700 font-bold text-xs uppercase tracking-[0.18em]">
+            <ShieldCheck size={15} />
+            Personal Safety
+          </p>
 
-          {/* Status Messages */}
-          {error && (
-            <div className="mb-4 p-3 bg-red-100 border border-red-400 text-red-700 rounded-lg text-sm">
-              {error}
+          <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight mt-2">
+            Safety Control Center
+          </h1>
+
+          <p className="text-slate-500 text-sm sm:text-base mt-2 max-w-2xl">
+            Welcome back, <span className="font-semibold text-slate-700">{user?.name || 'User'}</span>.
+            Manage your safety session and emergency contacts below.
+          </p>
+        </section>
+
+        {/* ── Error feedback ── */}
+        {error && (
+          <div
+            role="alert"
+            className="rounded-2xl bg-red-50 border border-red-200 p-5 flex items-start gap-3 text-red-900"
+          >
+            <AlertTriangle size={21} className="shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold text-sm">Action Needs Attention</p>
+              <p className="text-sm mt-1 leading-relaxed">{error}</p>
             </div>
-          )}
+          </div>
+        )}
 
-          {successMessage && (
-            <div className="mb-4 p-3 bg-green-100 border border-green-400 text-green-700 rounded-lg text-sm">
-              {successMessage}
-            </div>
-          )}
-          {permissionWarning && (
-            <div role="status" className="mb-4 p-3 bg-amber-50 border border-amber-300 text-amber-800 rounded-lg text-sm">
-              {permissionWarning}
-            </div>
-          )}
+        {/* ── Success feedback ── */}
+        {successMessage && (
+          <div
+            role="status"
+            className="rounded-2xl bg-teal-50 border border-teal-200 p-5 flex items-start gap-3 text-teal-900"
+          >
+            <CheckCircle2 size={21} className="shrink-0 mt-0.5" />
+            <p className="text-sm font-medium leading-relaxed">{successMessage}</p>
+          </div>
+        )}
 
-          {/* Active Session Info */}
-          {(sessionActive || cleanupPending) && (
-            <div className="mb-4 p-3 bg-blue-50 border border-blue-200 rounded-lg">
-              <div className="flex items-center">
-                <div className={`w-3 h-3 rounded-full mr-2 ${sessionActive ? 'bg-green-500 animate-pulse' : 'bg-amber-500'}`}></div>
-                <p className="text-sm font-medium text-blue-900">
-                  {sessionActive ? 'Session Active' : 'Session cleanup pending'}
-                </p>
+        {/* ── Permission / notification warning ── */}
+        {permissionWarning && (
+          <div
+            role="status"
+            className="rounded-2xl bg-amber-50 border border-amber-200 p-5 flex items-start gap-3 text-amber-900"
+          >
+            <AlertTriangle size={21} className="shrink-0 mt-0.5" />
+            <p className="text-sm leading-relaxed">{permissionWarning}</p>
+          </div>
+        )}
+
+        {/* ── Main cards ── */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+
+          {/* ── Safety Session card ── */}
+          <section className="bg-white border border-slate-200 rounded-3xl shadow-sm overflow-hidden">
+            <div className="p-6 sm:p-8">
+
+              <div className="flex items-start justify-between gap-3 mb-6">
+                <div className="w-14 h-14 bg-teal-50 rounded-2xl text-teal-700 flex items-center justify-center">
+                  <Activity size={28} />
+                </div>
+                <span className={`text-xs font-bold px-3 py-2 rounded-full ${sessionStatusClass}`}>
+                  {sessionStatusLabel}
+                </span>
               </div>
-              {sessionId && (
-                <p className="text-xs text-blue-700 mt-1 font-mono">
-                  ID: {sessionId.substring(0, 20)}...
-                </p>
+
+              <h2 className="text-xl font-extrabold text-slate-900">Safety Session</h2>
+              <p className="text-sm text-slate-500 mt-1 mb-6">
+                Start a session to begin location tracking and enable emergency features.
+              </p>
+
+              {/* Session ID badge */}
+              {sessionId && (sessionActive || cleanupPending) && (
+                <div className="mb-5 flex items-center gap-2 rounded-xl bg-slate-50 border border-slate-200 px-4 py-3">
+                  <div className={`w-2.5 h-2.5 rounded-full shrink-0 ${sessionActive ? 'bg-teal-500 animate-pulse' : 'bg-amber-500'}`} />
+                  <p className="text-xs text-slate-600 font-mono truncate">
+                    {sessionId.substring(0, 24)}…
+                  </p>
+                </div>
+              )}
+
+              {/* Location sync pending notice */}
+              {locationSyncPending && (
+                <div role="status" className="mb-5 rounded-xl bg-amber-50 border border-amber-200 px-4 py-3 text-amber-800 text-sm">
+                  {sessionActive
+                    ? 'A location update could not sync. Tracking will continue and retry with a newer update.'
+                    : 'The latest location could not sync before tracking stopped.'}
+                </div>
+              )}
+
+              {/* Start / Stop / Retry button */}
+              {!sessionActive && !cleanupPending ? (
+                <button
+                  type="button"
+                  onClick={handleStartSession}
+                  disabled={loading}
+                  className="w-full rounded-2xl bg-teal-700 hover:bg-teal-800 disabled:bg-slate-400 disabled:cursor-not-allowed text-white py-4 font-bold text-sm transition flex items-center justify-center gap-2 shadow-sm"
+                >
+                  {loading ? (
+                    <>
+                      <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                      Starting Session…
+                    </>
+                  ) : (
+                    <>
+                      <Activity size={19} />
+                      Start Safety Session
+                    </>
+                  )}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleStopSession}
+                  disabled={loading}
+                  className="w-full rounded-2xl bg-red-600 hover:bg-red-700 disabled:bg-slate-400 disabled:cursor-not-allowed text-white py-4 font-bold text-sm transition flex items-center justify-center gap-2 shadow-sm"
+                >
+                  {loading ? (
+                    <>
+                      <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                      {cleanupPending ? 'Retrying Cleanup…' : 'Stopping Session…'}
+                    </>
+                  ) : (
+                    <>
+                      <RefreshCw size={19} />
+                      {cleanupPending ? 'Retry Session Cleanup' : 'Stop Safety Session'}
+                    </>
+                  )}
+                </button>
               )}
             </div>
-          )}
-          {locationSyncPending && (
-            <div role="status" className="mb-4 p-3 bg-amber-50 border border-amber-200 text-amber-800 rounded-lg text-sm">
-              {sessionActive
-                ? 'A location update could not sync. Tracking will continue and retry with a newer update.'
-                : 'The latest location could not sync before tracking stopped.'}
-            </div>
-          )}
+          </section>
 
-          <div className="space-y-3">
-            {/* Start/Stop Session Button */}
-            {!sessionActive && !cleanupPending ? (
-              <button
-                className="w-full bg-green-600 hover:bg-green-700 disabled:bg-gray-400 disabled:cursor-not-allowed text-white py-4 rounded-lg font-semibold transition shadow-lg flex items-center justify-center"
-                onClick={handleStartSession}
-                disabled={loading}
-              >
-                {loading ? (
-                  <>
-                    <div className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin mr-2"></div>
-                    Starting Session...
-                  </>
-                ) : (
-                  <>
-                    <svg className="w-6 h-6 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z" />
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-                    </svg>
-                    Start Safety Session
-                  </>
-                )}
-              </button>
-            ) : (
-              <button
-                className="w-full bg-red-600 hover:bg-red-700 disabled:bg-gray-400 disabled:cursor-not-allowed text-white py-4 rounded-lg font-semibold transition shadow-lg flex items-center justify-center"
-                onClick={handleStopSession}
-                disabled={loading}
-              >
-                {loading ? (
-                  <>
-                    <div className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin mr-2"></div>
-                    Stopping Session...
-                  </>
-                ) : (
-                  <>
-                    <svg className="w-6 h-6 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 10a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1h-4a1 1 0 01-1-1v-4z" />
-                    </svg>
-                    {cleanupPending ? 'Retry Session Cleanup' : 'Stop Safety Session'}
-                  </>
-                )}
-              </button>
-            )}
+          {/* ── Right column ── */}
+          <div className="space-y-6">
 
-            {/* Emergency SOS Button */}
-            <button
-              className="w-full bg-red-600 hover:bg-red-700 text-white py-4 rounded-lg font-semibold transition shadow-lg flex items-center justify-center"
-              onClick={() => alert('Emergency SOS feature coming soon!')}
-            >
-              <svg className="w-6 h-6 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-              </svg>
-              Emergency SOS
-            </button>
+            {/* ── Emergency SOS card (placeholder) ── */}
+            <section className="bg-white border border-slate-200 rounded-3xl shadow-sm p-6 sm:p-8">
+              <div className="w-14 h-14 bg-red-50 rounded-2xl text-red-600 flex items-center justify-center mb-5">
+                <Siren size={28} />
+              </div>
+
+              <h2 className="text-xl font-extrabold text-slate-900">Emergency SOS</h2>
+              <p className="text-sm text-slate-500 mt-1 mb-6">
+                Send an emergency alert to your trusted contacts.
+              </p>
+
+              <button
+                type="button"
+                onClick={() => alert('Emergency SOS feature coming soon!')}
+                className="w-full rounded-2xl bg-red-600 hover:bg-red-700 text-white py-4 font-bold text-sm transition flex items-center justify-center gap-2 shadow-sm"
+              >
+                <Siren size={19} />
+                Emergency SOS
+              </button>
+            </section>
+
+            {/* ── Quick actions card ── */}
+            <section className="bg-white border border-slate-200 rounded-3xl shadow-sm p-6 sm:p-8">
+              <h2 className="text-lg font-extrabold text-slate-900 mb-5">Quick Actions</h2>
+
+              <div className="space-y-3">
+                <button
+                  type="button"
+                  onClick={() => navigate('/contacts')}
+                  className="w-full flex items-center gap-4 rounded-2xl border border-slate-200 bg-slate-50 hover:border-teal-300 hover:bg-teal-50/40 px-5 py-4 transition"
+                >
+                  <div className="w-10 h-10 rounded-xl bg-teal-100 text-teal-700 flex items-center justify-center shrink-0">
+                    <Users size={20} />
+                  </div>
+                  <div className="text-left">
+                    <p className="text-sm font-bold text-slate-800">Trusted Contacts</p>
+                    <p className="text-xs text-slate-500 mt-0.5">Manage your safety network</p>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => navigate('/profile')}
+                  className="w-full flex items-center gap-4 rounded-2xl border border-slate-200 bg-slate-50 hover:border-teal-300 hover:bg-teal-50/40 px-5 py-4 transition"
+                >
+                  <div className="w-10 h-10 rounded-xl bg-sky-100 text-sky-700 flex items-center justify-center shrink-0">
+                    <UserRound size={20} />
+                  </div>
+                  <div className="text-left">
+                    <p className="text-sm font-bold text-slate-800">My Profile</p>
+                    <p className="text-xs text-slate-500 mt-0.5">View and update your account</p>
+                  </div>
+                </button>
+              </div>
+            </section>
+
           </div>
         </div>
-
-        {/* Quick Actions */}
-        <div className="bg-white rounded-xl shadow-md p-6">
-          <h3 className="text-lg font-bold text-gray-800 mb-4">Quick Actions</h3>
-
-          <div className="grid grid-cols-2 gap-3">
-            {/* Session History */}
-            <button
-              className="bg-blue-50 hover:bg-blue-100 p-4 rounded-lg transition text-center"
-              onClick={() => alert('Session History coming soon!')}
-            >
-              <svg className="w-8 h-8 mx-auto mb-2 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
-              </svg>
-              <p className="text-sm font-medium text-gray-700">History</p>
-            </button>
-
-            {/* Trusted Contacts */}
-            <button
-              className="bg-purple-50 hover:bg-purple-100 p-4 rounded-lg transition text-center"
-              onClick={() => navigate('/contacts')}
-            >
-              <svg className="w-8 h-8 mx-auto mb-2 text-purple-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0zm6 3a2 2 0 11-4 0 2 2 0 014 0zM7 10a2 2 0 11-4 0 2 2 0 014 0z" />
-              </svg>
-              <p className="text-sm font-medium text-gray-700">Contacts</p>
-            </button>
-
-            {/* Settings */}
-            <button
-              className="bg-gray-50 hover:bg-gray-100 p-4 rounded-lg transition text-center"
-              onClick={() => alert('Settings coming soon!')}
-            >
-              <svg className="w-8 h-8 mx-auto mb-2 text-gray-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
-              </svg>
-              <p className="text-sm font-medium text-gray-700">Settings</p>
-            </button>
-
-            {/* Profile */}
-            <button
-              className="bg-green-50 hover:bg-green-100 p-4 rounded-lg transition text-center"
-              onClick={() => navigate('/profile')}
-            >
-              <svg className="w-8 h-8 mx-auto mb-2 text-green-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
-              </svg>
-              <p className="text-sm font-medium text-gray-700">Profile</p>
-            </button>
-          </div>
-        </div>
-      </div>
+      </main>
     </div>
   );
 };
