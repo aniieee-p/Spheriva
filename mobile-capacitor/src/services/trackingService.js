@@ -17,11 +17,12 @@
  * - FAILED_PERMISSION_REVOKED: Permission revoked, cleanup in progress
  */
 
-import { registerPlugin } from '@capacitor/core';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 import { apiService } from './api.service';
 import { storageService } from './storage.service';
 
 const BackgroundGeolocation = registerPlugin('BackgroundGeolocation');
+const NativeTracking = registerPlugin('NativeTracking');
 import {
   initializePermissionManager,
   notifySessionStarted,
@@ -30,7 +31,10 @@ import {
   notifySessionFailed,
   resetSessionState,
   getCurrentSessionStatus,
-  getForegroundLocationStatus
+  getForegroundLocationStatus,
+  requestSafetySessionPermissions,
+  getBackgroundLocationStatus,
+  PermissionState
 } from '../utils/permissions';
 
 // ============================================================================
@@ -44,8 +48,10 @@ const SessionState = {
   IDLE: 'idle',
   STARTING: 'starting',
   WATCHER_REGISTERING: 'watcher_registering',
+  NATIVE_STARTING: 'native_starting',
   ACTIVE: 'active',
   STOPPING: 'stopping',
+  NATIVE_CLEANUP_PENDING: 'native_cleanup_pending',
   FAILED_WATCHER_STUCK: 'failed_watcher_stuck',
   FAILED_PERMISSION_REVOKED: 'failed_permission_revoked',
   BACKEND_END_PENDING: 'backend_end_pending',
@@ -80,6 +86,7 @@ const trackingState = {
   startCompletionPromise: null,
   recoveryPromise: null,
   recoveryOwnerId: null,
+  stopPromise: null,
 
   // Session lifecycle
   sessionState: SessionState.IDLE,
@@ -88,6 +95,9 @@ const trackingState = {
   activeSessionId: null,
   activeSessionOwnerId: null,
   activeWatcherId: null,
+  captureProvider: null,
+  nativeCleanupPending: false,
+  nativeLocationListenerHandle: null,
   backendCleanupPending: false,
   backendSessionEnded: false,
   watcherCleanupPending: false,
@@ -142,6 +152,8 @@ const resetActiveTrackingState = () => {
   trackingState.activeSessionId = null;
   trackingState.activeSessionOwnerId = null;
   trackingState.activeWatcherId = null;
+  trackingState.captureProvider = null;
+  trackingState.nativeCleanupPending = false;
   trackingState.backendCleanupPending = false;
   trackingState.backendSessionEnded = false;
   trackingState.watcherCleanupPending = false;
@@ -166,7 +178,7 @@ const persistTrackingState = async (lifecycleState, overrides = {}) => {
   const ownerId = overrides.userId || trackingState.activeSessionOwnerId;
   if (!ownerId) throw new Error('Authenticated user ID is required to persist tracking state');
 
-  await storageService.saveSessionTrackingState(ownerId, {
+  const record = {
     sessionId: overrides.sessionId !== undefined
       ? overrides.sessionId
       : trackingState.activeSessionId,
@@ -177,7 +189,555 @@ const persistTrackingState = async (lifecycleState, overrides = {}) => {
     backendEnded: overrides.backendEnded !== undefined
       ? overrides.backendEnded
       : trackingState.backendSessionEnded
+  };
+  const captureProvider = overrides.captureProvider !== undefined
+    ? overrides.captureProvider
+    : trackingState.captureProvider;
+  if (captureProvider !== null && captureProvider !== undefined) {
+    record.captureProvider = captureProvider;
+  }
+  await storageService.saveSessionTrackingState(ownerId, record);
+};
+
+const isAndroid = () => Capacitor.getPlatform() === 'android';
+const NATIVE_CAPTURE_PROVIDER = 'native-android';
+const NATIVE_PERMISSION_SESSION_PREFIX = 'native-session:';
+
+const removeNativeLocationListener = async () => {
+  const listener = trackingState.nativeLocationListenerHandle;
+  if (!listener) return true;
+  try {
+    await listener.remove();
+    if (trackingState.nativeLocationListenerHandle === listener) {
+      trackingState.nativeLocationListenerHandle = null;
+    }
+    return true;
+  } catch (error) {
+    console.error('Failed to remove native location listener:', error);
+    return false;
+  }
+};
+
+const registerNativeLocationListener = async (ownerId, sessionId, generation) => {
+  if (trackingState.nativeLocationListenerHandle) {
+    const removed = await removeNativeLocationListener();
+    if (!removed) {
+      throw new Error('A previous native location listener could not be removed');
+    }
+  }
+
+  const listener = await NativeTracking.addListener('locationUpdate', (event) => {
+    if (
+      generation !== trackingState.callbackGeneration ||
+      !trackingState.acceptingLocationUploads ||
+      trackingState.sessionState !== SessionState.ACTIVE ||
+      trackingState.captureProvider !== NATIVE_CAPTURE_PROVIDER ||
+      trackingState.activeSessionOwnerId !== ownerId ||
+      trackingState.activeSessionId !== sessionId ||
+      event?.ownerId !== ownerId ||
+      event?.sessionId !== sessionId
+    ) {
+      return;
+    }
+
+    processLocationUpdate({
+      latitude: event.latitude,
+      longitude: event.longitude,
+      time: event.timestamp
+    });
   });
+
+  if (
+    generation !== trackingState.callbackGeneration ||
+    trackingState.cancelStartRequested
+  ) {
+    await listener.remove();
+    return false;
+  }
+  trackingState.nativeLocationListenerHandle = listener;
+  return true;
+};
+
+const getNativeTrackingStatus = async () => {
+  const status = await NativeTracking.getTrackingStatus();
+  if (!status || typeof status !== 'object') {
+    throw new Error('Native tracking returned an invalid status response');
+  }
+  return status;
+};
+
+const nativeStatusConfirmsStopped = (status) => {
+  if (
+    status.running === true ||
+    status.locationRequestsRemoved !== true ||
+    status.locationRemovalStatus !== 'confirmed' ||
+    status.locationRemovalStatusPersisted !== true
+  ) {
+    return false;
+  }
+  return status.statePersistenceSucceeded !== false;
+};
+
+const stopNativeCapture = async (expectedSessionId, expectedOwnerId) => {
+  let status;
+  try {
+    status = await getNativeTrackingStatus();
+  } catch (error) {
+    console.error('Could not inspect native tracking before stop:', error);
+    return { success: false, reason: 'native_status_unavailable', error };
+  }
+
+  const nativeSessionId = status.sessionId;
+  const nativeOwnerId = status.ownerId;
+  const hasServiceOrSavedState =
+    status.running === true ||
+    status.servicePresent === true ||
+    (nativeSessionId && status.persistedLifecycleState !== 'stopped');
+
+  if (hasServiceOrSavedState) {
+    // The native service's own identifiers must both be non-empty strings.
+    // An absent native sessionId or ownerId means we cannot confirm which
+    // session owns the running service and it is not safe to stop it.
+    if (typeof nativeSessionId !== 'string' || !nativeSessionId) {
+      return {
+        success: false,
+        reason: 'native_session_identity_unknown',
+        status
+      };
+    }
+    if (typeof nativeOwnerId !== 'string' || !nativeOwnerId) {
+      return {
+        success: false,
+        reason: 'native_session_identity_unknown',
+        status
+      };
+    }
+
+    // Both expected identifiers must be independently established, non-empty
+    // strings supplied by the caller from JS-side state (e.g. the backend-
+    // confirmed session ID and the authenticated user ID). Null, undefined, or
+    // empty values indicate the caller could not establish identity, which is
+    // not sufficient authorization to stop an active native session.
+    if (typeof expectedSessionId !== 'string' || !expectedSessionId) {
+      return {
+        success: false,
+        reason: 'native_session_identity_unknown',
+        status
+      };
+    }
+    if (typeof expectedOwnerId !== 'string' || !expectedOwnerId) {
+      return {
+        success: false,
+        reason: 'native_session_identity_unknown',
+        status
+      };
+    }
+
+    // Both expected identifiers must exactly match the native service's
+    // reported values. A mismatch means the running service belongs to a
+    // different session or user and must not be stopped here.
+    if (nativeSessionId !== expectedSessionId || nativeOwnerId !== expectedOwnerId) {
+      return {
+        success: false,
+        reason: 'native_session_mismatch',
+        status,
+        nativeSessionId,
+        nativeOwnerId
+      };
+    }
+
+    try {
+      const stopResult = await NativeTracking.stopTracking({
+        sessionId: nativeSessionId
+      });
+      if (stopResult?.locationRequestsRemoved === false) {
+        console.warn('Native stop did not confirm location request removal:', stopResult);
+      }
+    } catch (error) {
+      console.error('Native tracking stop request failed:', error);
+      return { success: false, reason: 'native_stop_failed', error, status };
+    }
+  }
+
+  const deadline = Date.now() + 5000;
+  let finalStatus = status;
+  do {
+    try {
+      finalStatus = await getNativeTrackingStatus();
+    } catch (error) {
+      console.error('Could not confirm native tracking stop:', error);
+      return { success: false, reason: 'native_status_unavailable', error };
+    }
+    if (nativeStatusConfirmsStopped(finalStatus)) {
+      return {
+        success: true,
+        status: finalStatus,
+        stoppedSessionId: nativeSessionId || expectedSessionId || null,
+        stoppedOwnerId: nativeOwnerId || expectedOwnerId || null
+      };
+    }
+    if (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  } while (Date.now() < deadline);
+
+  return {
+    success: false,
+    reason: 'native_stop_unconfirmed',
+    status: finalStatus
+  };
+};
+
+const setNativeCleanupPending = async (ownerId, sessionId, reason) => {
+  trackingState.activeSessionOwnerId = ownerId;
+  trackingState.activeSessionId = sessionId || null;
+  trackingState.activeWatcherId = null;
+  trackingState.captureProvider = NATIVE_CAPTURE_PROVIDER;
+  trackingState.nativeCleanupPending = true;
+  trackingState.backendCleanupPending = Boolean(sessionId);
+  trackingState.watcherCleanupPending = false;
+  trackingState.acceptingLocationUploads = false;
+  trackingState.pendingLocationUpload = null;
+  trackingState.callbackGeneration++;
+  trackingState.sessionState = SessionState.NATIVE_CLEANUP_PENDING;
+  trackingState.recoveryReason = reason;
+  try {
+    await persistTrackingState('native_cleanup_pending', {
+      userId: ownerId,
+      sessionId: sessionId || null,
+      watcherId: null,
+      captureProvider: NATIVE_CAPTURE_PROVIDER
+    });
+  } catch (error) {
+    console.error('Could not persist native tracking cleanup state:', error);
+  }
+};
+
+const reconcileNativeCaptureBeforeStart = async (ownerId) => {
+  let status;
+  try {
+    status = await getNativeTrackingStatus();
+  } catch (error) {
+    return {
+      success: false,
+      reason: 'native_status_unavailable',
+      error: error.message
+    };
+  }
+
+  if (
+    status.running !== true &&
+    status.servicePresent !== true &&
+    (!status.sessionId || status.persistedLifecycleState === 'stopped')
+  ) {
+    return { success: true, stopped: true };
+  }
+
+  const stopped = await stopNativeCapture(status.sessionId, status.ownerId);
+  if (!stopped.success) {
+    await setNativeCleanupPending(
+      ownerId,
+      status.sessionId || null,
+      stopped.reason
+    );
+    return {
+      success: false,
+      reason: stopped.reason,
+      cleanupPending: true,
+      sessionId: status.sessionId || null,
+      error: stopped.error?.message
+    };
+  }
+  return { success: true, stopped: true };
+};
+
+const activateNativeSession = async (ownerId, sessionId, generation) => {
+  if (!trackingState.nativeLocationListenerHandle) {
+    const registered = await registerNativeLocationListener(
+      ownerId,
+      sessionId,
+      generation
+    );
+    if (!registered) {
+      throw new Error('Native location listener registration was cancelled');
+    }
+  }
+
+  const notifyResult = notifySessionStarted(
+    sessionId,
+    `${NATIVE_PERMISSION_SESSION_PREFIX}${sessionId}`
+  );
+  if (!notifyResult.success) {
+    await removeNativeLocationListener();
+    throw new Error(`Permission session initialization failed: ${notifyResult.reason}`);
+  }
+
+  trackingState.sessionState = SessionState.ACTIVE;
+  trackingState.acceptingLocationUploads = true;
+  trackingState.nativeCleanupPending = false;
+  trackingState.backendCleanupPending = false;
+  trackingState.watcherCleanupPending = false;
+  await persistTrackingState('active', {
+    userId: ownerId,
+    sessionId,
+    watcherId: null,
+    captureProvider: NATIVE_CAPTURE_PROVIDER,
+    backendEnded: false
+  });
+  return notifyResult;
+};
+
+const nativePermissionsReady = async () => {
+  const [foreground, background] = await Promise.all([
+    getForegroundLocationStatus(),
+    getBackgroundLocationStatus()
+  ]);
+  return foreground.canUseLocation === true &&
+    background.canUseBackgroundLocation === true;
+};
+
+const startNativeCapture = async (ownerId, sessionId, generation) => {
+  const registered = await registerNativeLocationListener(
+    ownerId,
+    sessionId,
+    generation
+  );
+  if (!registered) {
+    return { success: false, reason: 'start_cancelled', stopped: true };
+  }
+
+  let startResult;
+  try {
+    startResult = await NativeTracking.startTracking({ ownerId, sessionId });
+  } catch (error) {
+    console.error('Native tracking start call failed:', error);
+    startResult = null;
+  }
+
+  let status = null;
+  try {
+    status = await getNativeTrackingStatus();
+  } catch (error) {
+    console.error('Could not inspect native tracking after start:', error);
+  }
+
+  const confirmedRunning =
+    startResult?.outcome === 'running' &&
+    startResult?.sessionMatches === true &&
+    startResult?.serviceRunning === true &&
+    startResult?.requestedOwnerId === ownerId &&
+    startResult?.requestedSessionId === sessionId &&
+    status?.running === true &&
+    status?.ownerId === ownerId &&
+    status?.sessionId === sessionId;
+
+  if (confirmedRunning && !trackingState.cancelStartRequested) {
+    return { success: true, status };
+  }
+
+  const stopped = await stopNativeCapture(sessionId, ownerId);
+  await removeNativeLocationListener();
+  if (!stopped.success) {
+    return {
+      success: false,
+      reason: trackingState.cancelStartRequested
+        ? 'start_cancelled_native_cleanup_pending'
+        : 'native_start_cleanup_pending',
+      cleanupPending: true,
+      status: stopped.status || status,
+      error: stopped.error?.message
+    };
+  }
+  return {
+    success: false,
+    reason: trackingState.cancelStartRequested
+      ? 'start_cancelled'
+      : startResult?.outcome === 'cancelled'
+        ? 'native_start_cancelled'
+        : 'native_start_unconfirmed',
+    stopped: true,
+    status
+  };
+};
+
+const reconcileNativeSession = async (ownerId, sessionId) => {
+  trackingState.activeSessionOwnerId = ownerId;
+  trackingState.activeSessionId = sessionId;
+  trackingState.activeWatcherId = null;
+  trackingState.captureProvider = NATIVE_CAPTURE_PROVIDER;
+  trackingState.backendCleanupPending = true;
+  trackingState.backendSessionEnded = false;
+  trackingState.watcherCleanupPending = false;
+  trackingState.cancelStartRequested = false;
+
+  let permissionsReady;
+  try {
+    permissionsReady = await nativePermissionsReady();
+  } catch (error) {
+    console.error('Could not verify native session permissions during recovery:', error);
+    return {
+      success: false,
+      reason: 'permission_check_failed',
+      cleanupPending: true,
+      sessionId,
+      error: error.message
+    };
+  }
+  if (!permissionsReady) {
+    const cleanup = await resolveStoredSessionCleanup(ownerId);
+    return {
+      ...cleanup,
+      success: false,
+      reason: cleanup.reason || 'location_permission_required',
+      permissionRequired: true,
+      cleanupPending: true,
+      sessionId
+    };
+  }
+
+  let status;
+  try {
+    status = await getNativeTrackingStatus();
+  } catch (error) {
+    await setNativeCleanupPending(ownerId, sessionId, 'native_status_unavailable');
+    return {
+      success: false,
+      reason: 'native_status_unavailable',
+      cleanupPending: true,
+      sessionId,
+      error: error.message
+    };
+  }
+
+  const matchingRunningSession =
+    status.running === true &&
+    status.ownerId === ownerId &&
+    status.sessionId === sessionId;
+  if (!matchingRunningSession) {
+    const stopped = await stopNativeCapture(sessionId, ownerId);
+    if (!stopped.success) {
+      await setNativeCleanupPending(ownerId, sessionId, stopped.reason);
+      return {
+        success: false,
+        reason: stopped.reason,
+        cleanupPending: true,
+        nativeCleanupPending: true,
+        sessionId
+      };
+    }
+  }
+
+  const initResult = trackingState.permissionsInitialized
+    ? { success: true }
+    : await initializeTrackingService();
+  if (!initResult.success) {
+    const stopped = await stopNativeCapture(sessionId, ownerId);
+    if (!stopped.success) {
+      await setNativeCleanupPending(ownerId, sessionId, stopped.reason);
+      return {
+        success: false,
+        reason: 'permission_manager_init_failed',
+        cleanupPending: true,
+        nativeCleanupPending: true,
+        sessionId
+      };
+    }
+    const ended = await completeBackendSession(sessionId, ownerId);
+    if (ended.success) resetActiveTrackingState();
+    return {
+      success: false,
+      reason: ended.success
+        ? 'permission_manager_init_failed'
+        : 'backend_cleanup_pending',
+      cleanupPending: !ended.success,
+      backendCleanupPending: !ended.success,
+      sessionId
+    };
+  }
+
+  const generation = ++trackingState.callbackGeneration;
+  trackingState.sessionState = matchingRunningSession
+    ? SessionState.NATIVE_STARTING
+    : SessionState.NATIVE_STARTING;
+  trackingState.acceptingLocationUploads = false;
+  trackingState.nativeCleanupPending = false;
+  try {
+    if (!matchingRunningSession) {
+      await persistTrackingState('native_starting', {
+        userId: ownerId,
+        sessionId,
+        watcherId: null,
+        captureProvider: NATIVE_CAPTURE_PROVIDER
+      });
+      const startResult = await startNativeCapture(ownerId, sessionId, generation);
+      if (!startResult.success) {
+        if (startResult.cleanupPending) {
+          await setNativeCleanupPending(ownerId, sessionId, startResult.reason);
+          return {
+            success: false,
+            reason: startResult.reason,
+            cleanupPending: true,
+            nativeCleanupPending: true,
+            sessionId
+          };
+        }
+        const ended = await completeBackendSession(sessionId, ownerId);
+        if (ended.success) resetActiveTrackingState();
+        return {
+          success: false,
+          reason: ended.success
+            ? startResult.reason
+            : 'backend_cleanup_pending',
+          cleanupPending: !ended.success,
+          backendCleanupPending: !ended.success,
+          sessionId
+        };
+      }
+    } else {
+      const registered = await registerNativeLocationListener(
+        ownerId,
+        sessionId,
+        generation
+      );
+      if (!registered) {
+        throw new Error('Native location listener registration was cancelled');
+      }
+    }
+
+    await activateNativeSession(ownerId, sessionId, generation);
+    return { success: true, recovered: true, sessionId };
+  } catch (error) {
+    console.error('Could not activate recovered native safety session:', error);
+    trackingState.acceptingLocationUploads = false;
+    trackingState.callbackGeneration++;
+    const listenerRemoved = await removeNativeLocationListener();
+    const stopped = await stopNativeCapture(sessionId, ownerId);
+    if (!listenerRemoved || !stopped.success) {
+      await setNativeCleanupPending(
+        ownerId,
+        sessionId,
+        stopped.reason || 'native_listener_cleanup_failed'
+      );
+      return {
+        success: false,
+        reason: 'native_cleanup_pending',
+        cleanupPending: true,
+        nativeCleanupPending: true,
+        sessionId,
+        error: error.message
+      };
+    }
+    const ended = await completeBackendSession(sessionId, ownerId);
+    if (ended.success) resetActiveTrackingState();
+    return {
+      success: false,
+      reason: ended.success ? 'native_session_activation_failed' : 'backend_cleanup_pending',
+      cleanupPending: !ended.success,
+      backendCleanupPending: !ended.success,
+      sessionId,
+      error: error.message
+    };
+  }
 };
 
 const completeBackendSession = async (sessionId, ownerId, skipBackendEnd = false) => {
@@ -301,10 +861,69 @@ const resolveStoredSessionCleanup = async (userId, { skipBackendEnd = false } = 
     ? null
     : pending.sessionId || null;
   trackingState.activeWatcherId = pending.watcherId || null;
+  trackingState.captureProvider = pending.captureProvider || null;
   trackingState.stuckWatcherId = null;
   trackingState.backendSessionEnded = pending.backendEnded === true;
   trackingState.backendCleanupPending = true;
   trackingState.watcherCleanupPending = false;
+
+  if (pending.captureProvider === NATIVE_CAPTURE_PROVIDER) {
+    trackingState.acceptingLocationUploads = false;
+    trackingState.pendingLocationUpload = null;
+    trackingState.callbackGeneration++;
+    const listenerRemoved = await removeNativeLocationListener();
+    if (trackingState.locationUploadPromise) {
+      await trackingState.locationUploadPromise;
+    }
+
+    const nativeStop = await stopNativeCapture(
+      pending.sessionId || null,
+      String(userId)
+    );
+    if (!nativeStop.success || !listenerRemoved) {
+      await setNativeCleanupPending(
+        String(userId),
+        pending.sessionId || null,
+        nativeStop.reason || 'native_listener_cleanup_failed'
+      );
+      return {
+        success: false,
+        found: true,
+        reason: nativeStop.reason || 'native_listener_cleanup_failed',
+        cleanupPending: true,
+        nativeCleanupPending: true,
+        backendCleanupPending: Boolean(pending.sessionId),
+        watcherCleanupPending: false,
+        sessionId: pending.sessionId || null,
+        error: nativeStop.error?.message
+      };
+    }
+
+    trackingState.nativeCleanupPending = false;
+    trackingState.activeWatcherId = null;
+    trackingState.watcherCleanupPending = false;
+    resetSessionState();
+    const nativeCleanupResult = pending.sessionId
+      ? await completeBackendSession(
+        pending.sessionId,
+        String(userId),
+        skipBackendEnd
+      )
+      : { success: true };
+    if (nativeCleanupResult.success) {
+      resetActiveTrackingState();
+      return { ...nativeCleanupResult, found: true, nativeStopped: true };
+    }
+    trackingState.sessionState = SessionState.BACKEND_END_PENDING;
+    return {
+      ...nativeCleanupResult,
+      found: true,
+      nativeStopped: true,
+      backendCleanupPending: true,
+      watcherCleanupPending: false,
+      sessionId: pending.sessionId || null
+    };
+  }
 
   let watcherRemoved = false;
   if (isUnownedSessionLifecycle(pending.lifecycleState) && pending.watcherId) {
@@ -617,11 +1236,99 @@ export async function initializeTrackingService() {
 
   trackingState.initializationPromise = initPromise;
   return await initPromise;
-}
+};
+
+const stopNativeSessionForOwnerSwitch = async (newOwnerId) => {
+  const oldOwnerId = trackingState.activeSessionOwnerId;
+  const oldSessionId = trackingState.activeSessionId;
+  trackingState.acceptingLocationUploads = false;
+  trackingState.pendingLocationUpload = null;
+  trackingState.callbackGeneration++;
+
+  const listenerRemoved = await removeNativeLocationListener();
+  if (trackingState.locationUploadPromise) {
+    await trackingState.locationUploadPromise;
+  }
+  const stopped = await stopNativeCapture(oldSessionId, oldOwnerId);
+  if (!listenerRemoved || !stopped.success) {
+    await setNativeCleanupPending(
+      oldOwnerId || newOwnerId,
+      oldSessionId,
+      stopped.reason || 'native_listener_cleanup_failed'
+    );
+    return {
+      success: false,
+      reason: stopped.reason || 'native_listener_cleanup_failed',
+      cleanupPending: true,
+      nativeCleanupPending: true,
+      sessionId: oldSessionId
+    };
+  }
+
+  if (oldOwnerId && oldSessionId) {
+    try {
+      await storageService.saveSessionTrackingState(oldOwnerId, {
+        userId: oldOwnerId,
+        sessionId: oldSessionId,
+        watcherId: null,
+        captureProvider: NATIVE_CAPTURE_PROVIDER,
+        lifecycleState: 'backend_cleanup_pending',
+        backendEnded: false
+      });
+    } catch (error) {
+      console.error('Could not retain old-owner backend cleanup state:', error);
+      return {
+        success: false,
+        reason: 'cleanup_persistence_failed',
+        cleanupPending: true,
+        nativeStopped: true,
+        error: error.message
+      };
+    }
+  }
+
+  resetSessionState();
+  resetActiveTrackingState();
+  return {
+    success: true,
+    switchedOwner: true,
+    previousOwnerId: oldOwnerId,
+    previousSessionId: oldSessionId
+  };
+};
 
 const recoverSafetySessionInternal = async (userId) => {
   const ownerId = userId ? String(userId) : '';
   if (!ownerId) return { success: false, reason: 'authentication_required' };
+
+  if (
+    trackingState.sessionState !== SessionState.IDLE &&
+    trackingState.activeSessionOwnerId &&
+    trackingState.activeSessionOwnerId !== ownerId
+  ) {
+    if (trackingState.captureProvider === NATIVE_CAPTURE_PROVIDER) {
+      if (
+        trackingState.sessionState === SessionState.STARTING ||
+        trackingState.sessionState === SessionState.NATIVE_STARTING
+      ) {
+        trackingState.cancelStartRequested = true;
+        const pendingStart = trackingState.startCompletionPromise;
+        if (pendingStart) await pendingStart;
+      }
+      if (trackingState.captureProvider === NATIVE_CAPTURE_PROVIDER) {
+        const switched = await stopNativeSessionForOwnerSwitch(ownerId);
+        if (!switched.success) return switched;
+      }
+    } else {
+      return {
+        success: false,
+        reason: 'another_user_session_in_memory',
+        cleanupPending: true,
+        backendCleanupPending: trackingState.backendCleanupPending,
+        watcherCleanupPending: trackingState.watcherCleanupPending
+      };
+    }
+  }
 
   if (
     trackingState.sessionState !== SessionState.IDLE &&
@@ -640,8 +1347,9 @@ const recoverSafetySessionInternal = async (userId) => {
   const liveSessionIsKnown = trackingState.sessionState === SessionState.ACTIVE &&
     trackingState.activeSessionOwnerId === ownerId &&
     isValidBackendSessionId(trackingState.activeSessionId) &&
-    typeof trackingState.activeWatcherId === 'string' &&
-    trackingState.activeWatcherId.length > 0;
+    (trackingState.captureProvider === NATIVE_CAPTURE_PROVIDER ||
+      (typeof trackingState.activeWatcherId === 'string' &&
+        trackingState.activeWatcherId.length > 0));
   let pending;
   try {
     pending = await storageService.getPendingSessionCleanup(ownerId);
@@ -723,6 +1431,18 @@ const recoverSafetySessionInternal = async (userId) => {
   }
 
   const serverSessionId = activeSession?._id || null;
+
+  if (
+    isAndroid() &&
+    pending?.captureProvider === NATIVE_CAPTURE_PROVIDER &&
+    pending.sessionId === serverSessionId &&
+    isValidBackendSessionId(pending.sessionId)
+  ) {
+    if (pending.lifecycleState === 'native_cleanup_pending') {
+      return await resolveStoredSessionCleanup(ownerId);
+    }
+    return await reconcileNativeSession(ownerId, pending.sessionId);
+  }
 
   if (pending?.lifecycleState === 'create_conflict') {
     if (serverSessionId) {
@@ -837,6 +1557,9 @@ const recoverSafetySessionInternal = async (userId) => {
 
   if (liveSessionIsKnown) {
     if (serverSessionId === trackingState.activeSessionId) {
+      if (trackingState.captureProvider === NATIVE_CAPTURE_PROVIDER) {
+        return await reconcileNativeSession(ownerId, trackingState.activeSessionId);
+      }
       return {
         success: true,
         recovered: false,
@@ -844,7 +1567,7 @@ const recoverSafetySessionInternal = async (userId) => {
       };
     }
 
-    const stopped = await stopSafetySession();
+    const stopped = await stopSafetySessionInternal();
     if (!stopped.success) return { ...stopped, cleanupPending: true };
     if (!serverSessionId) return { success: true, recovered: true };
     pending = await storageService.getPendingSessionCleanup(ownerId);
@@ -1026,6 +1749,46 @@ const recoverSafetySessionInternal = async (userId) => {
     };
   }
 
+  if (isAndroid() && serverSessionId && !pending) {
+    let nativeStatus;
+    try {
+      nativeStatus = await getNativeTrackingStatus();
+    } catch (error) {
+      trackingState.activeSessionOwnerId = ownerId;
+      trackingState.activeSessionId = null;
+      trackingState.captureProvider = NATIVE_CAPTURE_PROVIDER;
+      await setNativeCleanupPending(ownerId, null, 'native_status_unavailable');
+      return {
+        success: false,
+        reason: 'native_status_unavailable',
+        cleanupPending: true,
+        nativeCleanupPending: true,
+        sessionId: serverSessionId,
+        error: error.message
+      };
+    }
+    if (nativeStatus.running === true || nativeStatus.servicePresent === true) {
+      const stopped = await stopNativeCapture(
+        nativeStatus.sessionId || null,
+        nativeStatus.ownerId || null
+      );
+      if (!stopped.success) {
+        await setNativeCleanupPending(
+          ownerId,
+          nativeStatus.sessionId || null,
+          stopped.reason
+        );
+        return {
+          success: false,
+          reason: stopped.reason,
+          cleanupPending: true,
+          nativeCleanupPending: true,
+          sessionId: serverSessionId
+        };
+      }
+    }
+  }
+
   trackingState.activeSessionOwnerId = ownerId;
   trackingState.activeSessionId = serverSessionId;
   trackingState.activeWatcherId = null;
@@ -1114,6 +1877,9 @@ export async function recoverSafetySession(userId) {
  * @returns {Promise<Object>} Start result
  */
 export async function startSafetySession(options = {}) {
+  if (trackingState.stopPromise) {
+    await trackingState.stopPromise;
+  }
   if (trackingState.recoveryPromise) {
     await trackingState.recoveryPromise;
   }
@@ -1199,6 +1965,13 @@ export async function startSafetySession(options = {}) {
       return { success: false, reason: 'start_cancelled' };
     }
 
+    if (isAndroid()) {
+      const nativeReconciliation = await reconcileNativeCaptureBeforeStart(ownerId);
+      if (!nativeReconciliation.success) {
+        return nativeReconciliation;
+      }
+    }
+
     // STEP 5: Initialize permission manager if needed
     if (!trackingState.permissionsInitialized) {
       const initResult = await initializeTrackingService();
@@ -1212,10 +1985,10 @@ export async function startSafetySession(options = {}) {
       }
     }
 
-    // STEP 6: Check permissions
+    // STEP 6: Request and verify required permissions before creating a backend session.
     let permissionStatus;
     try {
-      permissionStatus = await getForegroundLocationStatus();
+      permissionStatus = await requestSafetySessionPermissions();
     } catch (permError) {
       trackingState.sessionState = SessionState.IDLE;
       return {
@@ -1226,7 +1999,7 @@ export async function startSafetySession(options = {}) {
     }
 
     // Validate permission status structure
-    if (!permissionStatus || typeof permissionStatus.canUseLocation !== 'boolean') {
+    if (!permissionStatus || typeof permissionStatus.readyToStart !== 'boolean') {
       trackingState.sessionState = SessionState.IDLE;
       return {
         success: false,
@@ -1235,13 +2008,19 @@ export async function startSafetySession(options = {}) {
       };
     }
 
-    if (!permissionStatus.canUseLocation) {
+    if (!permissionStatus.readyToStart) {
       trackingState.sessionState = SessionState.IDLE;
+      const foregroundDenied = permissionStatus.reason === 'location_permission_denied';
       return {
         success: false,
-        reason: 'location_permission_denied',
-        permissionState: permissionStatus.permission,
-        coarseLocation: permissionStatus.coarseLocation
+        reason: permissionStatus.reason ||
+          (foregroundDenied
+            ? 'location_permission_denied'
+            : 'background_location_permission_required'),
+        permissionState: permissionStatus.foreground?.permission,
+        coarseLocation: permissionStatus.foreground?.coarseLocation,
+        note: permissionStatus.note,
+        permissionStatus
       };
     }
 
@@ -1407,6 +2186,176 @@ export async function startSafetySession(options = {}) {
       };
     }
 
+    if (isAndroid()) {
+      trackingState.captureProvider = NATIVE_CAPTURE_PROVIDER;
+      trackingState.nativeCleanupPending = false;
+      trackingState.sessionState = SessionState.NATIVE_STARTING;
+      try {
+        await persistTrackingState('native_starting', {
+          userId: ownerId,
+          sessionId,
+          watcherId: null,
+          captureProvider: NATIVE_CAPTURE_PROVIDER,
+          backendEnded: false
+        });
+      } catch (error) {
+        const ended = await completeBackendSession(sessionId, ownerId);
+        if (ended.success) resetActiveTrackingState();
+        return {
+          success: false,
+          reason: ended.success
+            ? 'tracking_state_persistence_failed'
+            : 'backend_cleanup_pending',
+          error: error.message,
+          cleanupPending: !ended.success,
+          backendCleanupPending: !ended.success,
+          sessionId: ended.success ? undefined : sessionId
+        };
+      }
+
+      trackingState.callbackGeneration++;
+      const nativeGeneration = trackingState.callbackGeneration;
+      trackingState.earlyCallbackBuffer = [];
+      trackingState.bufferProcessed = false;
+      const nativeStart = await startNativeCapture(
+        ownerId,
+        sessionId,
+        nativeGeneration
+      );
+      if (!nativeStart.success) {
+        if (nativeStart.cleanupPending) {
+          await setNativeCleanupPending(ownerId, sessionId, nativeStart.reason);
+          return {
+            success: false,
+            reason: nativeStart.reason,
+            cleanupPending: true,
+            nativeCleanupPending: true,
+            backendCleanupPending: true,
+            sessionId,
+            error: nativeStart.error
+          };
+        }
+
+        if (trackingState.nativeLocationListenerHandle) {
+          const listenerRemoved = await removeNativeLocationListener();
+          if (!listenerRemoved) {
+            await setNativeCleanupPending(
+              ownerId,
+              sessionId,
+              'native_listener_cleanup_failed'
+            );
+            return {
+              success: false,
+              reason: 'native_listener_cleanup_failed',
+              cleanupPending: true,
+              nativeCleanupPending: true,
+              backendCleanupPending: true,
+              sessionId
+            };
+          }
+        }
+
+        const cleanupResult = await completeBackendSession(sessionId, ownerId);
+        if (cleanupResult.success) resetActiveTrackingState();
+        else trackingState.sessionState = SessionState.BACKEND_END_PENDING;
+        return {
+          success: false,
+          reason: cleanupResult.success
+            ? nativeStart.reason
+            : 'backend_cleanup_pending',
+          cleanupPending: !cleanupResult.success,
+          backendCleanupPending: !cleanupResult.success,
+          watcherCleanupPending: false,
+          sessionId: cleanupResult.success ? undefined : sessionId
+        };
+      }
+
+      if (trackingState.cancelStartRequested) {
+        trackingState.acceptingLocationUploads = false;
+        trackingState.callbackGeneration++;
+        const listenerRemoved = await removeNativeLocationListener();
+        const stopped = await stopNativeCapture(sessionId, ownerId);
+        if (!listenerRemoved || !stopped.success) {
+          await setNativeCleanupPending(
+            ownerId,
+            sessionId,
+            stopped.reason || 'native_listener_cleanup_failed'
+          );
+          return {
+            success: false,
+            reason: 'native_cleanup_pending',
+            cleanupPending: true,
+            nativeCleanupPending: true,
+            backendCleanupPending: true,
+            sessionId
+          };
+        }
+        const cleanupResult = await completeBackendSession(sessionId, ownerId);
+        if (cleanupResult.success) resetActiveTrackingState();
+        else trackingState.sessionState = SessionState.BACKEND_END_PENDING;
+        return {
+          success: false,
+          reason: cleanupResult.success ? 'start_cancelled' : 'backend_cleanup_pending',
+          cleanupPending: !cleanupResult.success,
+          backendCleanupPending: !cleanupResult.success,
+          sessionId: cleanupResult.success ? undefined : sessionId
+        };
+      }
+
+      try {
+        const notifyResult = await activateNativeSession(
+          ownerId,
+          sessionId,
+          nativeGeneration
+        );
+        return {
+          success: true,
+          sessionId,
+          captureProvider: NATIVE_CAPTURE_PROVIDER,
+          status: notifyResult.status,
+          appState: notifyResult.appState,
+          bufferedCallbacks: 0,
+          notificationWarning: permissionStatus.notificationWarning || null
+        };
+      } catch (activationError) {
+        console.error('Native tracking activated but JavaScript session activation failed:', activationError);
+        trackingState.acceptingLocationUploads = false;
+        trackingState.callbackGeneration++;
+        const listenerRemoved = await removeNativeLocationListener();
+        const stopped = await stopNativeCapture(sessionId, ownerId);
+        if (!listenerRemoved || !stopped.success) {
+          await setNativeCleanupPending(
+            ownerId,
+            sessionId,
+            stopped.reason || 'native_listener_cleanup_failed'
+          );
+          return {
+            success: false,
+            reason: 'native_cleanup_pending',
+            cleanupPending: true,
+            nativeCleanupPending: true,
+            backendCleanupPending: true,
+            sessionId,
+            error: activationError.message
+          };
+        }
+        resetSessionState();
+        const cleanupResult = await completeBackendSession(sessionId, ownerId);
+        if (cleanupResult.success) resetActiveTrackingState();
+        else trackingState.sessionState = SessionState.BACKEND_END_PENDING;
+        return {
+          success: false,
+          reason: cleanupResult.success
+            ? 'native_session_activation_failed'
+            : 'backend_cleanup_pending',
+          cleanupPending: !cleanupResult.success,
+          backendCleanupPending: !cleanupResult.success,
+          sessionId: cleanupResult.success ? undefined : sessionId,
+          error: activationError.message
+        };
+      }
+    }
+
     // STEP 8: Increment callback generation and initialize buffer
     trackingState.callbackGeneration++;
     const currentGeneration = trackingState.callbackGeneration;
@@ -1560,7 +2509,8 @@ export async function startSafetySession(options = {}) {
         watcherId,
         status: notifyResult.status,
         appState: notifyResult.appState,
-        bufferedCallbacks: processedCount
+        bufferedCallbacks: processedCount,
+        notificationWarning: permissionStatus.notificationWarning || null
       };
 
     } catch (postRegistrationError) {
@@ -1696,7 +2646,42 @@ export async function startSafetySession(options = {}) {
  *
  * @returns {Promise<Object>} Stop result
  */
-export async function stopSafetySession({ skipBackendEnd = false } = {}) {
+export async function stopSafetySession(options = {}) {
+  if (trackingState.stopPromise) {
+    return await trackingState.stopPromise;
+  }
+
+  const stopPromise = (async () => {
+    if (trackingState.recoveryPromise) {
+      await trackingState.recoveryPromise;
+    }
+
+    if (
+      trackingState.sessionState === SessionState.STARTING ||
+      trackingState.sessionState === SessionState.WATCHER_REGISTERING ||
+      trackingState.sessionState === SessionState.NATIVE_STARTING
+    ) {
+      trackingState.cancelStartRequested = true;
+      const pendingStart = trackingState.startCompletionPromise;
+      if (pendingStart) await pendingStart;
+      if (trackingState.sessionState === SessionState.IDLE) {
+        return { success: true, alreadyStopped: true, reason: 'start_cancelled' };
+      }
+    }
+
+    return await stopSafetySessionInternal(options);
+  })();
+  trackingState.stopPromise = stopPromise;
+  try {
+    return await stopPromise;
+  } finally {
+    if (trackingState.stopPromise === stopPromise) {
+      trackingState.stopPromise = null;
+    }
+  }
+}
+
+async function stopSafetySessionInternal({ skipBackendEnd = false } = {}) {
   if (
     trackingState.sessionState === SessionState.BACKEND_CREATE_UNKNOWN ||
     trackingState.sessionState === SessionState.BACKEND_CREATE_CONFLICT ||
@@ -1761,6 +2746,20 @@ export async function stopSafetySession({ skipBackendEnd = false } = {}) {
       };
     }
 
+    if (trackingState.sessionState === SessionState.NATIVE_CLEANUP_PENDING) {
+      const ownerId = trackingState.activeSessionOwnerId;
+      const result = await resolveStoredSessionCleanup(ownerId);
+      return {
+        success: result.success,
+        reason: result.reason,
+        cleanupPending: !result.success,
+        nativeCleanupPending: trackingState.nativeCleanupPending,
+        backendCleanupPending: trackingState.backendCleanupPending,
+        sessionId: trackingState.activeSessionId,
+        error: result.error
+      };
+    }
+
     return {
       success: false,
       reason: cleanupResult.reason,
@@ -1787,7 +2786,95 @@ export async function stopSafetySession({ skipBackendEnd = false } = {}) {
     };
   }
 
-  // STEP 2: Transition to STOPPING
+  // STEP 2: Branch based on capture provider
+  if (trackingState.captureProvider === NATIVE_CAPTURE_PROVIDER) {
+    // Native Android stop path
+    trackingState.sessionState = SessionState.STOPPING;
+    const sessionId = trackingState.activeSessionId;
+    const ownerId = trackingState.activeSessionOwnerId;
+    const locationSyncPendingBeforeStop =
+      trackingState.locationSyncPending || trackingState.pendingLocationUpload !== null;
+
+    // STEP 2a: Invalidate callbacks FIRST
+    trackingState.acceptingLocationUploads = false;
+    trackingState.pendingLocationUpload = null;
+    trackingState.callbackGeneration++;
+
+    try {
+      await persistTrackingState('native_stopping', {
+        userId: ownerId,
+        sessionId,
+        watcherId: null,
+        captureProvider: NATIVE_CAPTURE_PROVIDER,
+        backendEnded: false
+      });
+    } catch (error) {
+      console.error('Failed to persist native tracking stop state:', error);
+    }
+
+    // STEP 2b: Await pending uploads
+    if (trackingState.locationUploadPromise) {
+      await trackingState.locationUploadPromise;
+    }
+
+    // STEP 2c: Remove native listener and stop native tracking
+    const listenerRemoved = await removeNativeLocationListener();
+    const nativeStop = await stopNativeCapture(sessionId, ownerId);
+
+    // STEP 2d: Check for confirmed native shutdown
+    if (!listenerRemoved || !nativeStop.success) {
+      await setNativeCleanupPending(
+        ownerId,
+        sessionId,
+        nativeStop.reason || 'native_listener_cleanup_failed'
+      );
+      return {
+        success: false,
+        reason: nativeStop.reason || 'native_listener_cleanup_failed',
+        cleanupPending: true,
+        nativeCleanupPending: true,
+        backendCleanupPending: true,
+        watcherCleanupPending: false,
+        sessionId,
+        canLogout: false,
+        locationSyncPending:
+          locationSyncPendingBeforeStop || trackingState.locationSyncPending
+      };
+    }
+
+    // STEP 2e: Native confirmed stopped, clean up state
+    trackingState.nativeCleanupPending = false;
+    trackingState.activeWatcherId = null;
+    trackingState.watcherCleanupPending = false;
+    resetSessionState();
+
+    // STEP 2f: End backend session only after confirmed native stop
+    const cleanupResult = await completeBackendSession(sessionId, ownerId, skipBackendEnd);
+    if (cleanupResult.success) {
+      resetActiveTrackingState();
+    } else {
+      trackingState.sessionState = SessionState.BACKEND_END_PENDING;
+    }
+
+    return {
+      success: cleanupResult.success,
+      reason: cleanupResult.reason,
+      cleanupPending: !cleanupResult.success,
+      stoppedSessionId: sessionId,
+      captureProvider: NATIVE_CAPTURE_PROVIDER,
+      nativeStopped: true,
+      backendCleanupPending: !cleanupResult.success,
+      watcherCleanupPending: false,
+      watcherStopped: true,
+      canLogout: cleanupResult.reason !== 'cleanup_persistence_failed',
+      locationSyncPending:
+        locationSyncPendingBeforeStop || trackingState.locationSyncPending,
+      error: cleanupResult.error
+    };
+  }
+
+  // Non-native capture provider stop path (iOS, other platforms)
+  // STEP 3: Transition to STOPPING
   trackingState.sessionState = SessionState.STOPPING;
   trackingState.cleanupStage = CleanupStage.WATCHER_REMOVAL_PENDING;
 
@@ -1798,7 +2885,7 @@ export async function stopSafetySession({ skipBackendEnd = false } = {}) {
   const locationSyncPendingBeforeStop =
     trackingState.locationSyncPending || trackingState.pendingLocationUpload !== null;
 
-  // STEP 3: Invalidate callbacks FIRST
+  // STEP 4: Invalidate callbacks FIRST
   trackingState.acceptingLocationUploads = false;
   trackingState.pendingLocationUpload = null;
   trackingState.callbackGeneration++;
@@ -1822,7 +2909,7 @@ export async function stopSafetySession({ skipBackendEnd = false } = {}) {
   const locationSyncPending =
     locationSyncPendingBeforeStop || trackingState.locationSyncPending;
 
-  // STEP 4: Attempt watcher removal
+  // STEP 5: Attempt watcher removal
   let removalSucceeded = false;
   try {
     await BackgroundGeolocation.removeWatcher({ id: watcherId });
@@ -1893,6 +2980,78 @@ export async function stopSafetySession({ skipBackendEnd = false } = {}) {
  * @returns {Promise<Object>} Retry result
  */
 export async function retryCleanup({ skipBackendEnd = false } = {}) {
+  if (trackingState.captureProvider === NATIVE_CAPTURE_PROVIDER) {
+    trackingState.sessionState = SessionState.STOPPING;
+    const sessionId = trackingState.activeSessionId;
+    const ownerId = trackingState.activeSessionOwnerId;
+    const locationSyncPendingBeforeStop =
+      trackingState.locationSyncPending || trackingState.pendingLocationUpload !== null;
+
+    trackingState.acceptingLocationUploads = false;
+    trackingState.pendingLocationUpload = null;
+    trackingState.callbackGeneration++;
+    try {
+      await persistTrackingState('native_stopping', {
+        userId: ownerId,
+        sessionId,
+        watcherId: null,
+        captureProvider: NATIVE_CAPTURE_PROVIDER,
+        backendEnded: false
+      });
+    } catch (error) {
+      console.error('Failed to persist native tracking stop state:', error);
+    }
+
+    if (trackingState.locationUploadPromise) {
+      await trackingState.locationUploadPromise;
+    }
+    const listenerRemoved = await removeNativeLocationListener();
+    const nativeStop = await stopNativeCapture(sessionId, ownerId);
+    if (!listenerRemoved || !nativeStop.success) {
+      await setNativeCleanupPending(
+        ownerId,
+        sessionId,
+        nativeStop.reason || 'native_listener_cleanup_failed'
+      );
+      return {
+        success: false,
+        reason: nativeStop.reason || 'native_listener_cleanup_failed',
+        cleanupPending: true,
+        nativeCleanupPending: true,
+        backendCleanupPending: true,
+        watcherCleanupPending: false,
+        sessionId,
+        canLogout: false,
+        locationSyncPending:
+          locationSyncPendingBeforeStop || trackingState.locationSyncPending
+      };
+    }
+
+    trackingState.nativeCleanupPending = false;
+    trackingState.activeWatcherId = null;
+    trackingState.watcherCleanupPending = false;
+    resetSessionState();
+    const cleanupResult = await completeBackendSession(sessionId, ownerId, skipBackendEnd);
+    if (cleanupResult.success) resetActiveTrackingState();
+    else trackingState.sessionState = SessionState.BACKEND_END_PENDING;
+
+    return {
+      success: cleanupResult.success,
+      reason: cleanupResult.reason,
+      cleanupPending: !cleanupResult.success,
+      stoppedSessionId: sessionId,
+      captureProvider: NATIVE_CAPTURE_PROVIDER,
+      nativeStopped: true,
+      backendCleanupPending: !cleanupResult.success,
+      watcherCleanupPending: false,
+      watcherStopped: true,
+      canLogout: cleanupResult.reason !== 'cleanup_persistence_failed',
+      locationSyncPending:
+        locationSyncPendingBeforeStop || trackingState.locationSyncPending,
+      error: cleanupResult.error
+    };
+  }
+
   // STEP 1: Validate state
   if (trackingState.sessionState !== SessionState.FAILED_WATCHER_STUCK) {
     return {
@@ -2589,6 +3748,63 @@ function handleLocationError(error) {
   } else {
     // Other error (GPS unavailable, etc.) - log but don't fail session
     console.warn('Non-permission location error:', error.message);
+  }
+}
+
+export async function verifyActiveSessionPermissions() {
+  if (trackingState.sessionState !== SessionState.ACTIVE) {
+    return {
+      success: true,
+      checked: false,
+      permissionRevoked: false,
+      sessionState: trackingState.sessionState
+    };
+  }
+
+  try {
+    const [foreground, background] = await Promise.all([
+      getForegroundLocationStatus(),
+      getBackgroundLocationStatus()
+    ]);
+
+    const foregroundRevoked =
+      foreground.permission !== PermissionState.UNKNOWN &&
+      foreground.canUseLocation !== true;
+    const backgroundRevoked =
+      background.permission !== PermissionState.UNKNOWN &&
+      background.canUseBackgroundLocation !== true;
+
+    if (!foregroundRevoked && !backgroundRevoked) {
+      if (foreground.permission === PermissionState.UNKNOWN ||
+          background.permission === PermissionState.UNKNOWN) {
+        console.warn('Could not confirm all active-session location permissions');
+        return { success: false, checked: true, permissionRevoked: false };
+      }
+      return { success: true, checked: true, permissionRevoked: false };
+    }
+
+    const reason = foregroundRevoked
+      ? 'foreground_location_permission_revoked'
+      : 'background_location_permission_revoked';
+    await initiateFailureCleanup(reason);
+    return {
+      success: trackingState.sessionState === SessionState.IDLE,
+      checked: true,
+      permissionRevoked: true,
+      cleanupPending:
+        trackingState.backendCleanupPending || trackingState.watcherCleanupPending,
+      backendCleanupPending: trackingState.backendCleanupPending,
+      watcherCleanupPending: trackingState.watcherCleanupPending,
+      reason
+    };
+  } catch (error) {
+    console.error('Could not verify active-session location permissions:', error);
+    return {
+      success: false,
+      checked: true,
+      permissionRevoked: false,
+      error: error.message
+    };
   }
 }
 

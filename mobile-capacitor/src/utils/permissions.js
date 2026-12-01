@@ -13,9 +13,10 @@
 
 import { Geolocation } from '@capacitor/geolocation';
 import { App } from '@capacitor/app';
-import { registerPlugin } from '@capacitor/core';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 
 const BackgroundGeolocation = registerPlugin('BackgroundGeolocation');
+const SafetyPermissions = registerPlugin('SafetyPermissions');
 // ============================================================================
 // CONSTANTS
 // ============================================================================
@@ -97,6 +98,9 @@ const STORAGE_KEYS = {
   BACKGROUND_CAPABILITY: 'spheriva_background_capability',
   LAST_CAPABILITY_TEST: 'spheriva_last_capability_test'
 };
+
+let waitingForBackgroundSettings = false;
+let backgroundSettingsRefreshPromise = null;
 
 // ============================================================================
 // TIMESTAMP VALIDATION
@@ -521,11 +525,33 @@ export async function getForegroundLocationStatus() {
 }
 
 export async function getBackgroundLocationStatus() {
-  return {
-    permission: PermissionState.UNKNOWN,
-    note: 'Background location permission cannot be checked programmatically',
-    historicalCapability: await getBackgroundCapabilityStatus()
-  };
+  if (Capacitor.getPlatform() !== 'android') {
+    return {
+      permission: PermissionState.UNKNOWN,
+      canUseBackgroundLocation: false,
+      note: 'Background location permission status is available only on Android'
+    };
+  }
+
+  try {
+    const status = await SafetyPermissions.getStatus();
+    return {
+      permission: status.backgroundLocationGranted
+        ? PermissionState.GRANTED
+        : PermissionState.DENIED,
+      canUseBackgroundLocation: status.backgroundLocationGranted === true,
+      sdkVersion: status.sdkVersion,
+      historicalCapability: await getBackgroundCapabilityStatus()
+    };
+  } catch (error) {
+    console.error('Failed to check background location permission:', error);
+    return {
+      permission: PermissionState.UNKNOWN,
+      canUseBackgroundLocation: false,
+      error: error.message,
+      historicalCapability: await getBackgroundCapabilityStatus()
+    };
+  }
 }
 
 export async function getBackgroundCapabilityStatus() {
@@ -562,11 +588,30 @@ export function getCurrentSessionStatus() {
 }
 
 export async function getNotificationStatus() {
-  return {
-    permission: PermissionState.UNKNOWN,
-    note: 'Notification permissions cannot be checked programmatically. User must verify in system settings.',
-    guidance: 'Check Settings → Apps → Spheriva → Notifications'
-  };
+  if (Capacitor.getPlatform() !== 'android') {
+    return {
+      permission: PermissionState.UNKNOWN,
+      note: 'Notification permission status is available only on Android'
+    };
+  }
+
+  try {
+    const status = await SafetyPermissions.getStatus();
+    return {
+      permission: status.notificationsGranted
+        ? PermissionState.GRANTED
+        : PermissionState.DENIED,
+      canShowNotifications: status.notificationsGranted === true,
+      sdkVersion: status.sdkVersion
+    };
+  } catch (error) {
+    console.error('Failed to check notification permission:', error);
+    return {
+      permission: PermissionState.UNKNOWN,
+      canShowNotifications: false,
+      error: error.message
+    };
+  }
 }
 
 export async function getAllPermissionStatus() {
@@ -591,9 +636,15 @@ export async function getAllPermissionStatus() {
 
 export async function requestForegroundLocation() {
   try {
-    const result = await Geolocation.requestPermissions({
-      permissions: ['location']
-    });
+    let result = await Geolocation.checkPermissions();
+    if (
+      result.location !== PermissionState.GRANTED &&
+      result.coarseLocation !== PermissionState.GRANTED
+    ) {
+      result = await Geolocation.requestPermissions({
+        permissions: ['location']
+      });
+    }
 
     let accuracy = LocationAccuracy.UNKNOWN;
 
@@ -632,12 +683,31 @@ export async function requestForegroundLocation() {
 }
 
 export async function requestNotificationPermission() {
-  return {
-    success: false,
-    note: 'Notification permissions must be configured in system settings',
-    guidance: 'Please enable notifications in Settings → Apps → Spheriva → Notifications',
-    action: 'open_settings_required'
-  };
+  if (Capacitor.getPlatform() !== 'android') {
+    return {
+      success: false,
+      warning: 'Notification permission could not be verified on this platform'
+    };
+  }
+
+  try {
+    const result = await SafetyPermissions.requestNotifications();
+    const granted = result.notificationsGranted === true;
+    return {
+      success: granted,
+      permission: granted ? PermissionState.GRANTED : PermissionState.DENIED,
+      warning: granted
+        ? null
+        : 'Notifications are disabled. Background tracking may be less visible; enable notifications in Android settings.'
+    };
+  } catch (error) {
+    console.error('Failed to request notification permission:', error);
+    return {
+      success: false,
+      permission: PermissionState.UNKNOWN,
+      warning: 'Notification permission could not be confirmed. You can enable it in Android settings.'
+    };
+  }
 }
 
 export async function openAppSettings() {
@@ -661,33 +731,122 @@ export async function openAppSettings() {
 export async function requestSafetySessionPermissions() {
   const foregroundResult = await requestForegroundLocation();
 
-  const capabilityStatus = await getBackgroundCapabilityStatus();
+  if (!foregroundResult.success) {
+    return {
+      foreground: foregroundResult,
+      background: await getBackgroundLocationStatus(),
+      notifications: await getNotificationStatus(),
+      needsSettings: foregroundResult.needsSettings,
+      readyToStart: false,
+      reason: 'location_permission_denied',
+      note: 'Foreground location permission is required before starting a safety session.'
+    };
+  }
 
-  const backgroundGuidance = {
-    status: 'requires_manual_setup',
-    note: 'Background location must be configured in system settings',
-    guidance: 'Settings → Apps → Spheriva → Permissions → Location → Allow all the time',
-    historicalCapability: capabilityStatus
-  };
+  let background = await getBackgroundLocationStatus();
+  if (background.permission !== PermissionState.GRANTED) {
+    if (Capacitor.getPlatform() === 'android') {
+      try {
+        const requestResult = await SafetyPermissions.requestBackgroundLocation();
+        if (requestResult.settingsOpened === true) {
+          waitingForBackgroundSettings = true;
+        }
+      } catch (error) {
+        console.error('Could not request background location permission:', error);
+      }
+      background = await getBackgroundLocationStatus();
+    }
+  }
+
+  if (background.permission === PermissionState.GRANTED) {
+    waitingForBackgroundSettings = false;
+  }
+
+  if (background.permission !== PermissionState.GRANTED) {
+    return {
+      foreground: foregroundResult,
+      background: {
+        ...background,
+        guidance: 'Allow Spheriva to access location all the time in Android app settings, then return and try again.'
+      },
+      notifications: await getNotificationStatus(),
+      needsSettings: true,
+      readyToStart: false,
+      reason: background.permission === PermissionState.UNKNOWN
+        ? 'background_permission_check_failed'
+        : 'background_location_permission_required',
+      note: background.error ||
+        'Background location is required. Allow location access all the time in Android settings, then return and try again.'
+    };
+  }
 
   const notificationGuidance = await requestNotificationPermission();
-
-  const needsSettings =
-    foregroundResult.needsSettings ||
-    capabilityStatus.capability === BackgroundTrackingCapability.FAILED;
+  const currentNotifications = await getNotificationStatus();
+  const notifications = {
+    ...currentNotifications,
+    warning: notificationGuidance.warning
+  };
 
   return {
     foreground: foregroundResult,
-    background: backgroundGuidance,
-    notifications: notificationGuidance,
-    needsSettings,
-    readyToStart:
-      foregroundResult.success &&
-      capabilityStatus.capability === BackgroundTrackingCapability.VERIFIED_WORKING,
-    note: needsSettings
-      ? 'User must configure permissions in system settings'
-      : null
+    background,
+    notifications,
+    needsSettings: false,
+    readyToStart: true,
+    notificationWarning: notificationGuidance.warning || null
   };
+}
+
+export async function refreshPendingBackgroundSettingsPermission() {
+  if (!waitingForBackgroundSettings) {
+    return { waiting: false, checked: false };
+  }
+
+  if (backgroundSettingsRefreshPromise) {
+    return await backgroundSettingsRefreshPromise;
+  }
+
+  const refreshPromise = (async () => {
+    try {
+      const [foreground, background] = await Promise.all([
+        getForegroundLocationStatus(),
+        getBackgroundLocationStatus()
+      ]);
+      const readyToStart =
+        foreground.canUseLocation === true &&
+        background.canUseBackgroundLocation === true;
+
+      return {
+        waiting: false,
+        checked: true,
+        readyToStart,
+        foreground,
+        background,
+        note: readyToStart
+          ? 'Background location is enabled. Tap Start Safety Session to continue.'
+          : 'Background location is still required. Allow Spheriva to access location all the time in Android settings, then return and try again.'
+      };
+    } finally {
+      waitingForBackgroundSettings = false;
+    }
+  })();
+
+  backgroundSettingsRefreshPromise = refreshPromise;
+  try {
+    return await refreshPromise;
+  } finally {
+    if (backgroundSettingsRefreshPromise === refreshPromise) {
+      backgroundSettingsRefreshPromise = null;
+    }
+  }
+}
+
+export function hasPendingBackgroundSettingsPermission() {
+  return waitingForBackgroundSettings;
+}
+
+export function clearPendingBackgroundSettingsPermission() {
+  waitingForBackgroundSettings = false;
 }
 
 // ============================================================================

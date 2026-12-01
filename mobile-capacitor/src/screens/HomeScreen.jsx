@@ -19,6 +19,7 @@ const HomeScreen = () => {
   const [sessionId, setSessionId] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
+  const [permissionWarning, setPermissionWarning] = useState(null);
   const [successMessage, setSuccessMessage] = useState(null);
 
   // Check for active session on mount and when component becomes visible
@@ -72,11 +73,29 @@ const HomeScreen = () => {
     const handleLocationSyncState = (event) => {
       setLocationSyncPending(event.detail?.pending === true);
     };
+    const handleBackgroundPermissionReturn = (event) => {
+      const { readyToStart, note } = event.detail || {};
+      if (readyToStart) {
+        setError(null);
+        setPermissionWarning(note);
+      } else {
+        setPermissionWarning(null);
+        setError(note || 'Background location is still required. Enable it in Android settings, then try again.');
+      }
+    };
     window.addEventListener('spheriva:location-sync-state', handleLocationSyncState);
+    window.addEventListener(
+      'spheriva:background-permission-return',
+      handleBackgroundPermissionReturn
+    );
 
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('spheriva:location-sync-state', handleLocationSyncState);
+      window.removeEventListener(
+        'spheriva:background-permission-return',
+        handleBackgroundPermissionReturn
+      );
     };
   }, []);
 
@@ -92,6 +111,7 @@ const HomeScreen = () => {
   const handleStartSession = async () => {
     setLoading(true);
     setError(null);
+    setPermissionWarning(null);
     setSuccessMessage(null);
 
     try {
@@ -106,6 +126,7 @@ const HomeScreen = () => {
         setSessionActive(true);
         setCleanupPending(false);
         setSessionId(result.sessionId);
+        setPermissionWarning(result.notificationWarning || null);
         setSuccessMessage('Safety session started successfully!');
         setTimeout(() => setSuccessMessage(null), 3000);
       } else {
@@ -121,6 +142,10 @@ const HomeScreen = () => {
           errorMsg = 'Invalid session options: ' + result.errors.join(', ');
         } else if (result.reason === 'location_permission_denied') {
           errorMsg = 'Location permission is required. Please enable it in Settings.';
+        } else if (result.reason === 'background_location_permission_required') {
+          errorMsg = result.note || 'Allow location access all the time in Android settings, then return and try again.';
+        } else if (result.reason === 'background_permission_check_failed') {
+          errorMsg = result.note || 'Could not verify background location permission. Please try again.';
         } else if (result.reason === 'stuck_watcher_exists') {
           errorMsg = result.note || 'Previous session cleanup required. Please retry cleanup.';
         } else if (result.reason === 'invalid_state') {
@@ -265,6 +290,11 @@ const HomeScreen = () => {
           {successMessage && (
             <div className="mb-4 p-3 bg-green-100 border border-green-400 text-green-700 rounded-lg text-sm">
               {successMessage}
+            </div>
+          )}
+          {permissionWarning && (
+            <div role="status" className="mb-4 p-3 bg-amber-50 border border-amber-300 text-amber-800 rounded-lg text-sm">
+              {permissionWarning}
             </div>
           )}
 

@@ -10,8 +10,14 @@ import { apiService } from '../services/api.service';
 import { storageService } from '../services/storage.service';
 import {
   cleanupSafetySessionForLogout,
-  recoverSafetySession
+  recoverSafetySession,
+  verifyActiveSessionPermissions
 } from '../services/trackingService';
+import {
+  clearPendingBackgroundSettingsPermission,
+  hasPendingBackgroundSettingsPermission,
+  refreshPendingBackgroundSettingsPermission
+} from '../utils/permissions';
 
 const AuthContext = createContext(null);
 
@@ -108,6 +114,18 @@ export const AuthProvider = ({ children }) => {
     let networkListener;
     let appStateListener;
 
+    const handlePendingPermissionFlow = async () => {
+      const permissionFlow =
+        await refreshPendingBackgroundSettingsPermission();
+      if (permissionFlow.checked) {
+        window.dispatchEvent(new CustomEvent(
+          'spheriva:background-permission-return',
+          { detail: permissionFlow }
+        ));
+      }
+      return permissionFlow.waiting;
+    };
+
     const registerListeners = async () => {
       try {
         const listener = await Network.addListener(
@@ -116,7 +134,10 @@ export const AuthProvider = ({ children }) => {
             const wasConnected = networkConnectedRef.current;
             networkConnectedRef.current = status.connected;
             if (status.connected && wasConnected !== true) {
-              void retrySafetySessionRecovery();
+              void (async () => {
+                if (hasPendingBackgroundSettingsPermission()) return;
+                await retrySafetySessionRecovery();
+              })();
             }
           }
         );
@@ -134,7 +155,18 @@ export const AuthProvider = ({ children }) => {
       try {
         const listener = await App.addListener('appStateChange', (state) => {
           if (state.isActive) {
-            void retrySafetySessionRecovery();
+            void (async () => {
+              if (await handlePendingPermissionFlow()) return;
+
+              const permissionCheck = await verifyActiveSessionPermissions();
+              if (
+                permissionCheck.sessionState === 'starting' ||
+                permissionCheck.sessionState === 'watcher_registering'
+              ) {
+                return;
+              }
+              await retrySafetySessionRecovery();
+            })();
           }
         });
         if (disposed) {
@@ -342,6 +374,7 @@ export const AuthProvider = ({ children }) => {
           };
         }
 
+        clearPendingBackgroundSettingsPermission();
         await storageService.clearAuth();
         setUser(null);
         userRef.current = null;
