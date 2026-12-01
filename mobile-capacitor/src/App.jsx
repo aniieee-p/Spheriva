@@ -6,6 +6,7 @@ import AppLayout from './components/AppLayout';
 import WelcomeScreen from './screens/WelcomeScreen';
 import LoginScreen from './screens/LoginScreen';
 import RegisterScreen from './screens/RegisterScreen';
+import DashboardPreview from './screens/DashboardPreview';
 import HomeScreen from './screens/HomeScreen';
 import ProfileScreen from './screens/ProfileScreen';
 import TrustedContactsScreen from './screens/TrustedContactsScreen';
@@ -26,7 +27,8 @@ function App() {
               </ProtectedRoute>
             }
           >
-            <Route path="/home" element={<HomeScreen />} />
+            <Route path="/home" element={<DashboardPreview />} />
+            <Route path="/home-old" element={<HomeScreen />} />
             <Route path="/profile" element={<ProfileScreen />} />
             <Route path="/contacts" element={<TrustedContactsScreen />} />
           </Route>
