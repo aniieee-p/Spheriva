@@ -53,11 +53,17 @@ apiClient.interceptors.response.use(
       });
     }
 
-    // Network error
+    // No response received: timeout or network error
     if (error.request) {
+      const timedOut =
+        error.code === 'ECONNABORTED' ||
+        /timeout/i.test(error.message || '');
       return Promise.reject({
         status: 0,
-        message: 'Network error. Please check your connection.',
+        code: error.code,
+        message: timedOut
+          ? 'The server is taking too long to respond. It may be waking up, please try again in a minute.'
+          : 'Network error. Please check your connection.',
       });
     }
 
@@ -73,7 +79,7 @@ apiClient.interceptors.response.use(
  */
 export const apiService = {
   // ==================== Authentication ====================
-  
+
   register: async (userData) => {
     return await apiClient.post(API_CONFIG.ENDPOINTS.AUTH.REGISTER, userData);
   },
@@ -91,7 +97,7 @@ export const apiService = {
   },
 
   // ==================== Safety Sessions ====================
-  
+
   createSession: async (sessionData) => {
     return await apiClient.post(API_CONFIG.ENDPOINTS.SESSION.CREATE, sessionData);
   },
@@ -121,11 +127,12 @@ export const apiService = {
 
   endSession: async (sessionId) => {
     const url = API_CONFIG.ENDPOINTS.SESSION.END.replace(':id', sessionId);
-    return await apiClient.post(url);
+    // Backend route is PATCH /api/sessions/:id/end
+    return await apiClient.patch(url);
   },
 
   // ==================== Emergency & Contacts ====================
-  
+
   sendEmergencyAlert: async (alertData) => {
     return await apiClient.post(API_CONFIG.ENDPOINTS.EMERGENCY.ALERT, alertData);
   },

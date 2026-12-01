@@ -6,10 +6,11 @@
 export const API_CONFIG = {
   // Base URL from environment variable with fallback
   BASE_URL: import.meta.env.VITE_API_BASE_URL || 'https://spheriva-backend.onrender.com/api',
-  
+
   // Timeout for requests (ms)
-  TIMEOUT: 30000,
-  
+  // 90s to accommodate Render cold-start wake-ups
+  TIMEOUT: 90000,
+
   // API endpoints
   ENDPOINTS: {
     AUTH: {
@@ -18,6 +19,7 @@ export const API_CONFIG = {
       ME: '/auth/me',
       UPDATE_PROFILE: '/auth/profile',
     },
+
     SESSION: {
       CREATE: '/sessions',
       ACTIVE: '/sessions/active',
@@ -27,8 +29,10 @@ export const API_CONFIG = {
       LOCATION: '/sessions/:id/location',
       END: '/sessions/:id/end',
     },
+
     EMERGENCY: {
-      ALERT: '/emergency/alert',
+      // SOS alert endpoint (POST /api/sos)
+      ALERT: '/sos',
       CONTACTS: '/emergency/contacts',
     },
   },
