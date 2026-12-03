@@ -1,3 +1,4 @@
+
 const mongoose = require('mongoose');
 const SOSAlert = require('../models/SOSAlert.model');
 const SafetySession = require('../models/SafetySession.model');
@@ -63,17 +64,48 @@ const createSOS = async (req, res) => {
           message: 'Active safety session not found'
         });
       }
+    } else {
+      // Find the user's active session automatically
+      session = await SafetySession.findOne({
+        user: req.user._id,
+        status: 'active'
+      });
     }
 
-    // Build location only when coordinates are provided
-    const location =
-      typeof latitude === 'number' && typeof longitude === 'number'
-        ? {
-            lat: latitude,
-            lng: longitude,
-            ...(typeof accuracy === 'number' ? { accuracy } : {})
-          }
-        : undefined;
+    // Prefer current GPS coordinates.
+    // If unavailable, use the latest saved session location.
+    const savedLocation = session?.latestLocation;
+
+    const resolvedLatitude =
+      typeof latitude === 'number'
+        ? latitude
+        : savedLocation?.latitude;
+
+    const resolvedLongitude =
+      typeof longitude === 'number'
+        ? longitude
+        : savedLocation?.longitude;
+
+    // Validate resolved coordinates
+    const validLocation =
+      typeof resolvedLatitude === 'number' &&
+      Number.isFinite(resolvedLatitude) &&
+      resolvedLatitude >= -90 &&
+      resolvedLatitude <= 90 &&
+      typeof resolvedLongitude === 'number' &&
+      Number.isFinite(resolvedLongitude) &&
+      resolvedLongitude >= -180 &&
+      resolvedLongitude <= 180;
+
+    const location = validLocation
+      ? {
+          lat: resolvedLatitude,
+          lng: resolvedLongitude,
+          ...(typeof accuracy === 'number'
+            ? { accuracy }
+            : {})
+        }
+      : undefined;
 
     // Generate emergency message
     const userName = req.user.name || 'The user';
@@ -81,10 +113,9 @@ const createSOS = async (req, res) => {
     const emergencySituation =
       situation?.trim() || 'User has triggered an SOS alert';
 
-    const locationText =
-      typeof latitude === 'number' && typeof longitude === 'number'
-        ? `${latitude}, ${longitude}`
-        : 'Location unavailable';
+    const locationText = location
+      ? `${location.lat}, ${location.lng}`
+      : 'Location unavailable';
 
     let aiEmergencyMessage;
 
@@ -95,7 +126,10 @@ const createSOS = async (req, res) => {
         location: locationText
       });
     } catch (aiError) {
-      console.error('Emergency message generation failed:', aiError);
+      console.error(
+        'Emergency message generation failed:',
+        aiError
+      );
       aiEmergencyMessage = null;
     }
 
@@ -113,6 +147,7 @@ const createSOS = async (req, res) => {
       message: 'SOS alert created successfully',
       data: { alert }
     });
+
   } catch (error) {
     // Handles duplicate clientRequestId race condition
     if (error.code === 11000) {
@@ -157,6 +192,7 @@ const getActiveSOS = async (req, res) => {
       success: true,
       data: { alerts }
     });
+
   } catch (error) {
     console.error('Get active SOS error:', error);
 
@@ -212,6 +248,7 @@ const acknowledgeSOS = async (req, res) => {
       message: 'SOS alert acknowledged successfully',
       data: { alert }
     });
+
   } catch (error) {
     console.error('Acknowledge SOS error:', error);
 
@@ -268,6 +305,7 @@ const resolveSOS = async (req, res) => {
       message: 'SOS alert resolved successfully',
       data: { alert }
     });
+
   } catch (error) {
     console.error('Resolve SOS error:', error);
 
@@ -323,6 +361,7 @@ const cancelSOS = async (req, res) => {
       message: 'SOS alert cancelled successfully',
       data: { alert }
     });
+
   } catch (error) {
     console.error('Cancel SOS error:', error);
 
